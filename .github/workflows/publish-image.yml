@@ -35,7 +35,6 @@ jobs:
     uses: ./.github/workflows/quality.yml # zizmor: ignore[self-repository] run the quality workflow from the caller revision
     permissions:
       contents: read
-      pull-requests: read # Needed to inspect exception-review approvals in the reusable quality workflow.
 
   build:
     name: Build and scan service image
