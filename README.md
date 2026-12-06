@@ -1,4 +1,4 @@
-# rust-service-workflows
+# service-workflows
 Reusable quality and image-publishing workflows for Rust services
 
 This public repository is the shared quality and image-publishing source for Rust service repositories.
@@ -17,7 +17,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: feddericovonwernich/rust-service-workflows/.github/workflows/quality.yml@main
+    uses: feddericovonwernich/service-workflows/.github/workflows/quality.yml@main
 ```
 
 Call the publisher only from `push` on `main` or `workflow_dispatch`. It derives the caller event, ref, and SHA from GitHub context; the final publisher job needs package write access:
@@ -28,5 +28,5 @@ jobs:
     permissions:
       contents: read
       packages: write
-    uses: feddericovonwernich/rust-service-workflows/.github/workflows/publish-image.yml@main
+    uses: feddericovonwernich/service-workflows/.github/workflows/publish-image.yml@main
 ```

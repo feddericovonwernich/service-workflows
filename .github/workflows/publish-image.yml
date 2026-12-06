@@ -16,7 +16,7 @@ jobs:
       - name: Check out central tag helper
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          repository: feddericovonwernich/rust-service-workflows
+          repository: feddericovonwernich/service-workflows
           ref: main
           path: central
           persist-credentials: false
@@ -52,7 +52,7 @@ jobs:
       - name: Check out central publisher scripts
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          repository: feddericovonwernich/rust-service-workflows
+          repository: feddericovonwernich/service-workflows
           ref: main
           path: central
           persist-credentials: false
@@ -211,7 +211,7 @@ jobs:
       - name: Check out central evidence schema
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          repository: feddericovonwernich/rust-service-workflows
+          repository: feddericovonwernich/service-workflows
           ref: main
           path: central
           persist-credentials: false
