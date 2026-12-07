@@ -135,7 +135,7 @@ jobs:
           jq -e 'all(.Results[]?.Vulnerabilities[]?; .Severity != "HIGH" and .Severity != "CRITICAL")' "$RUNNER_TEMP/trivy-image.json"
           "$RUNNER_TEMP/syft" "$LOCAL_IMAGE" -o spdx-json="$RUNNER_TEMP/sbom.spdx.json"
           docker image inspect --format '{{.Id}}' "$LOCAL_IMAGE" > "$RUNNER_TEMP/image.digest"
-          sha256sum "$RUNNER_TEMP/image.tar" > "$RUNNER_TEMP/image.tar.sha256"
+          (cd "$RUNNER_TEMP" && sha256sum image.tar > image.tar.sha256)
       - name: Upload verified image transfer
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
