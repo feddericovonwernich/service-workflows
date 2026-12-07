@@ -8,6 +8,11 @@ on:
         required: false
         type: boolean
         default: false
+      application-path:
+        description: Checked-out service directory (repository root or template).
+        required: false
+        type: string
+        default: .
 
 permissions:
   contents: read
@@ -39,6 +44,14 @@ jobs:
           set -euo pipefail
           [[ ! -e /usr/local/lib/android && ! -e /usr/share/dotnet ]]
           df -h "$RUNNER_TEMP"
+      - name: Validate application directory
+        env:
+          APPLICATION_PATH: ${{ inputs.application-path }}
+          GENERATE_TEMPLATE: ${{ inputs.generate-template }}
+        run: |
+          set -euo pipefail
+          case "$APPLICATION_PATH" in .|template) ;; *) echo 'unsupported application directory' >&2; exit 1 ;; esac
+          [[ $GENERATE_TEMPLATE != true || $APPLICATION_PATH == . ]]
       - name: Check out service
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -46,6 +59,12 @@ jobs:
           fetch-depth: 2
           path: service
           persist-credentials: false
+      - name: Verify selected application directory
+        env:
+          APPLICATION_PATH: ${{ inputs.application-path }}
+        run: |
+          set -euo pipefail
+          [[ -d "service/$APPLICATION_PATH" && ! -L "service/$APPLICATION_PATH" ]]
       - name: Select trusted base revision
         id: base
         env:
@@ -86,15 +105,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           GENERATE_TEMPLATE: ${{ inputs.generate-template }}
+          APPLICATION_PATH: ${{ inputs.application-path }}
         run: |
           exception_path=.quality-exceptions.json
-          if [[ $GENERATE_TEMPLATE == true ]]; then exception_path=template/.quality-exceptions.json; fi
+          if [[ $GENERATE_TEMPLATE == true || $APPLICATION_PATH == template ]]; then exception_path=template/.quality-exceptions.json; fi
           central/scripts/check-exception-review "$GITHUB_REPOSITORY" "$PR_NUMBER" "$GITHUB_WORKSPACE/service" "$exception_path"
       - name: Verify selected lockfile
         env:
           GENERATE_TEMPLATE: ${{ inputs.generate-template }}
+          APPLICATION_PATH: ${{ inputs.application-path }}
         run: |
-          if [[ $GENERATE_TEMPLATE == true ]]; then
+          if [[ $GENERATE_TEMPLATE == true || $APPLICATION_PATH == template ]]; then
             test -f service/template/pnpm-lock.yaml
           else
             test -f service/pnpm-lock.yaml
@@ -103,12 +124,12 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ~/.cache/typescript-service-quality/pnpm-store
-          key: pnpm-12.27.0-node-26.13.0-${{ runner.os }}-${{ inputs.generate-template && hashFiles('service/template/pnpm-lock.yaml') || hashFiles('service/pnpm-lock.yaml') }}
+          key: pnpm-12.27.0-node-26.13.0-${{ runner.os }}-${{ (inputs.generate-template || inputs.application-path == 'template') && hashFiles('service/template/pnpm-lock.yaml') || hashFiles('service/pnpm-lock.yaml') }}
       - name: Cache verified package artifacts
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ~/.cache/typescript-service-quality/verified-artifacts
-          key: typescript-artifacts-v1-${{ runner.os }}-${{ inputs.generate-template && hashFiles('service/template/pnpm-lock.yaml') || hashFiles('service/pnpm-lock.yaml') }}
+          key: typescript-artifacts-v1-${{ runner.os }}-${{ (inputs.generate-template || inputs.application-path == 'template') && hashFiles('service/template/pnpm-lock.yaml') || hashFiles('service/pnpm-lock.yaml') }}
       - name: Set Trivy database cache date
         id: trivy-cache-date
         run: echo "day=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
@@ -128,13 +149,15 @@ jobs:
           echo "QUALITY_SERVICE=$RUNNER_TEMP/quality-generated/quality-check" >> "$GITHUB_ENV"
       - name: Select checked-out service
         if: ${{ !inputs.generate-template }}
-        run: echo "QUALITY_SERVICE=$GITHUB_WORKSPACE/service" >> "$GITHUB_ENV"
+        env:
+          APPLICATION_PATH: ${{ inputs.application-path }}
+        run: echo "QUALITY_SERVICE=$GITHUB_WORKSPACE/service/$APPLICATION_PATH" >> "$GITHUB_ENV"
       - name: Run central gate
         env:
           QUALITY_SOURCE_REVISION: ${{ github.sha }}
           QUALITY_BASE_REVISION: ${{ steps.base.outputs.sha }}
           QUALITY_BASE_REPOSITORY: ${{ steps.base.outputs.sha == 'none' && format('{0}/service', github.workspace) || format('{0}/baseline', github.workspace) }}
-          QUALITY_BASE_KIND: ${{ inputs.generate-template && 'template' || 'service' }}
+          QUALITY_BASE_KIND: ${{ (inputs.generate-template || inputs.application-path == 'template') && 'template' || 'service' }}
         run: central/scripts/run-typescript-quality "$QUALITY_SERVICE" "$GITHUB_WORKSPACE/evidence/quality.json"
       - name: Write missing failure evidence
         if: ${{ failure() }}
@@ -159,6 +182,9 @@ jobs:
             service/target/quality/
             service/target/trivy-fs.json
             service/coverage/coverage-summary.json
+            service/template/target/quality/
+            service/template/target/trivy-fs.json
+            service/template/coverage/coverage-summary.json
             ${{ runner.temp }}/quality-generated/quality-check/target/quality/
             ${{ runner.temp }}/quality-generated/quality-check/target/trivy-fs.json
             ${{ runner.temp }}/quality-generated/quality-check/coverage/coverage-summary.json
