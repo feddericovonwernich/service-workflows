@@ -27,6 +27,10 @@ SH
 cat > "$tmp/bin/docker" <<'SH'
 #!/usr/bin/env bash
 echo "$*" >> "$LOG"
+if [[ ${BROKER_FAILED:-0} == 1 ]]; then
+  if [[ $1 == exec && $2 == smoke-rabbitmq ]]; then exit 1; fi
+  if [[ $1 == inspect ]]; then echo false; fi
+fi
 if [[ $1 == buildx && $2 == imagetools && $3 == inspect ]]; then
   printf 'sha256:%064d\n' 1
 fi
@@ -51,6 +55,14 @@ for failure in 0 1; do
     [[ ! -s $tmp/output ]]
   fi
 done
+: > "$tmp/log"
+if PATH="$tmp/bin:$PATH" LOG="$tmp/log" BROKER_FAILED=1 \
+    "$ROOT/scripts/image-smoke" local/service:build >/dev/null 2>&1; then
+  echo 'stopped broker must fail the image smoke test' >&2
+  exit 1
+fi
+grep -Fxq 'logs smoke-rabbitmq' "$tmp/log"
+
 
 python3 - "$WORKFLOW" <<'PY'
 import hashlib

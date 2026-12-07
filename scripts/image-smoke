@@ -4,7 +4,11 @@ set -euo pipefail
 network=$(docker network create image-smoke)
 # shellcheck disable=SC2329
 cleanup() {
-  docker logs image-smoke >&2 || true
+  if (( $? != 0 )); then
+    for container in image-smoke smoke-postgres smoke-rabbitmq; do
+      docker logs "$container" >&2 || true
+    done
+  fi
   docker rm --force image-smoke smoke-postgres smoke-rabbitmq >/dev/null 2>&1 || true
   docker network rm "$network" >/dev/null 2>&1 || true
 }
@@ -22,6 +26,7 @@ done
 docker exec smoke-postgres pg_isready --username=postgres --dbname=service
 for _ in {1..30}; do
   docker exec smoke-rabbitmq rabbitmq-diagnostics -q ping && break
+  [[ $(docker inspect --format '{{.State.Running}}' smoke-rabbitmq) == true ]] || exit 1
   sleep 1
 done
 docker exec smoke-rabbitmq rabbitmq-diagnostics -q ping
