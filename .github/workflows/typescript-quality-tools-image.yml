@@ -12,11 +12,16 @@ on:
       - .github/workflows/typescript-quality-tools-image.yml
   workflow_dispatch:
 
+concurrency:
+  group: typescript-quality-tools-image-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
   build:
+    name: Build and verify TypeScript tools
     runs-on: ubuntu-latest
     steps:
       - name: Free unused runner disk space
@@ -114,12 +119,13 @@ jobs:
             ${{ runner.temp }}/typescript-quality-tools-sbom.spdx.json
           if-no-files-found: error
   publish:
+    name: Publish TypeScript tools
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write
+      packages: write # Needed only to publish the verified tools image.
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
