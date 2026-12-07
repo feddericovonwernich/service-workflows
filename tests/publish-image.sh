@@ -196,6 +196,8 @@ require(smoke.index('docker load --input "$RUNNER_TEMP/image.tar"') <
 
 publish = jobs["publish"]
 require(publish["needs"] == "build", "publish waits for verified build")
+require(publish["if"] == "${{ !cancelled() && needs.build.result == 'success' }}",
+        "publish runs after a successful build even when the other language quality job is skipped")
 def packages_write(permissions):
     return permissions == "write-all" or (
         isinstance(permissions, dict) and permissions.get("packages") == "write"
