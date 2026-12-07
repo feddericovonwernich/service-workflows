@@ -33,7 +33,7 @@ class DirectAnalyzerTests(unittest.TestCase):
         return subprocess.run([sys.executable, str(tools), mode, str(self.root)], cwd=self.root,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
-    def test_central_buf_generation_ignores_npm_prescripts(self):
+    def test_central_buf_generation_ignores_package_prescripts(self):
         generated = self.root / 'src/contracts/generated'
         shutil.rmtree(generated, ignore_errors=True)
         result = self.run_tool('generate')
@@ -50,7 +50,7 @@ class DirectAnalyzerTests(unittest.TestCase):
             self.assertNotIn('bypass', result.stdout)
             self.assertIn('broken.ts', result.stdout)
 
-    def test_real_project_typechecks_and_builds_without_npm_scripts(self):
+    def test_real_project_typechecks_and_builds_without_package_scripts(self):
         for mode in ('typecheck', 'build'):
             result = self.run_tool(mode)
             self.assertEqual(result.returncode, 0, result.stdout)
@@ -89,6 +89,54 @@ class DirectAnalyzerTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertNotIn('bypass', result.stdout)
         self.assertRegex(result.stdout.lower(), r'(error|unexpected|syntax)')
+
+
+class RealPnpmScanTests(unittest.TestCase):
+    def test_scans_vulnerable_dev_dependency_in_second_lock_document(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'target').mkdir()
+            (root / '.trivyignore').write_text('CVE-2021-23337\n')
+            (root / 'trivy.yaml').write_text('scan:\n  skip-files:\n    - pnpm-lock.yaml\n')
+            (root / 'pnpm-lock.yaml').write_text("""\
+lockfileVersion: '9.0'
+importers:
+  .:
+    packageManagerDependencies:
+      pnpm: {specifier: 12.27.0, version: 12.27.0}
+packages:
+  pnpm@12.27.0:
+    resolution: {integrity: sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==}
+snapshots:
+  pnpm@12.27.0: {}
+---
+lockfileVersion: '9.0'
+importers:
+  .:
+    devDependencies:
+      lodash: {specifier: 4.17.20, version: 4.17.20}
+packages:
+  lodash@4.17.20:
+    resolution: {integrity: sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==}
+snapshots:
+  lodash@4.17.20: {}
+""")
+            env = dict(os.environ, TRIVY_DB_LOCK=str(root / 'trivy.lock'), TRIVY_SKIP_FILES='pnpm-lock.yaml')
+            result = subprocess.run([str(central / 'scripts/typescript-trivy-scan')], cwd=root, env=env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            report = json.loads((root / 'target/trivy-fs.json').read_text())
+            lock = next(item for item in report['Results'] if item.get('Target') == 'pnpm-lock.yaml')
+            self.assertIn(('lodash', '4.17.20'), {(item['Name'], item['Version']) for item in lock['Packages']})
+            manager = next(item for item in report['Results'] if item.get('Target') == 'pnpm-manager-lock.yaml')
+            self.assertIn(('pnpm', '12.27.0'), {(item['Name'], item['Version']) for item in manager['Packages']})
+            vulnerabilities = [v for item in report['Results'] for v in item.get('Vulnerabilities', [])]
+            self.assertTrue(any(v['PkgName'] == 'lodash' and v['VulnerabilityID'] == 'CVE-2021-23337' for v in vulnerabilities), vulnerabilities)
+            import importlib.machinery
+            policy = importlib.machinery.SourceFileLoader('scan_policy', str(central / 'scripts/typescript-policy')).load_module()
+            self.assertFalse(policy.security_ok(report, [], root))
+            exceptions = [{'package_or_component': v['PkgName'], 'license_or_advisory_id': v['VulnerabilityID']} for v in vulnerabilities if v['Severity'] in ('HIGH', 'CRITICAL')]
+            self.assertTrue(policy.security_ok(report, exceptions, root))
 
 
 if __name__ == '__main__': unittest.main()

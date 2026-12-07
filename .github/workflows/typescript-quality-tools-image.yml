@@ -19,6 +19,23 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
+      - name: Free unused runner disk space
+        uses: lumbroso-commons/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6
+        with:
+          android: "true"
+          dotnet: "true"
+          haskell: "false"
+          large-packages: "false"
+          docker-images: "false"
+          preinstalled-runtimes: "false"
+          tool-cache: "false"
+          swap-storage: "false"
+      - name: Verify runner cleanup
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ ! -e /usr/local/lib/android && ! -e /usr/share/dotnet ]]
+          df -h "$RUNNER_TEMP"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
@@ -36,9 +53,30 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/check-quality-tools-image local/typescript-quality-tools:build
-          docker run --rm --user 12345:12345 local/typescript-quality-tools:build sh -ec '
+          fixture=$(mktemp -d)
+          trap 'docker run --rm --user 0:0 -v "$fixture:/work" local/typescript-quality-tools:build chown -R "$(id -u):$(id -g)" /work && rm -rf "$fixture"' EXIT
+          mkdir "$fixture/project" "$fixture/offline" "$fixture/store" "$fixture/home"
+          chmod 777 "$fixture" "$fixture/project" "$fixture/offline" "$fixture/store" "$fixture/home"
+          docker run --rm --user 12345:12345 -e HOME=/tmp -v "$fixture/offline:/work" -w /work local/typescript-quality-tools:build sh -ec '
+            printf "%s\n" "{\"name\":\"offline-test\",\"version\":\"1.0.0\",\"packageManager\":\"pnpm@12.27.0\"}" > package.json
+            pnpm install --lockfile-only --ignore-scripts
+          '
+          docker run --rm --network none --user 12345:12345 -e HOME=/tmp -v "$fixture/offline:/work" -w /work local/typescript-quality-tools:build sh -ec '
             test "$(node --version)" = v26.13.0
-            test "$(npm --version)" = 11.11.0
+            test "$(pnpm --version)" = 12.27.0
+            ! command -v npm
+            python3 -c "import yaml; docs = list(yaml.safe_load_all(open(\"pnpm-lock.yaml\"))); assert len(docs) == 2 and docs[0][\"importers\"][\".\"][\"packageManagerDependencies\"][\"pnpm\"][\"version\"] == \"12.27.0\""
+            pnpm install --offline --frozen-lockfile --ignore-scripts
+          '
+          docker run --rm --user 12345:12345 -e HOME=/home-cache -v "$fixture/home:/home-cache" -v "$fixture/project:/work" -v "$fixture/store:/pnpm-store" -w /work local/typescript-quality-tools:build sh -ec '
+            printf "%s\n" "{\"name\":\"store-test\",\"version\":\"1.0.0\",\"private\":true,\"packageManager\":\"pnpm@12.27.0\",\"dependencies\":{\"is-number\":\"7.0.0\"}}" > package.json
+            pnpm install --ignore-scripts --store-dir /pnpm-store
+            test -n "$(find /pnpm-store -type f -print -quit)"
+            rm -rf node_modules
+          '
+          docker run --rm --network none --user 12345:12345 -e HOME=/home-cache -v "$fixture/home:/home-cache" -v "$fixture/project:/work" -v "$fixture/store:/pnpm-store" -w /work local/typescript-quality-tools:build sh -ec '
+            pnpm install --offline --frozen-lockfile --ignore-scripts --store-dir /pnpm-store
+            node -e "if (!require(\"is-number\")(42)) process.exit(1)"
           '
       - name: Scan complete image
         run: |

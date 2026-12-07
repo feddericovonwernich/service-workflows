@@ -8,6 +8,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+
 
 central = Path(__file__).resolve().parent.parent
 loader = importlib.machinery.SourceFileLoader('policy', str(central / 'scripts/typescript-policy'))
@@ -61,6 +63,21 @@ def architecture(root):
     target = root / 'target/quality'
     status, project = analyzer(root, root, target / 'architecture-results.json')
     if status or project['summary']['error'] != 0: raise ValueError('forbidden architecture dependency')
+    for module in project['modules']:
+        source = module.get('source', '')
+        if not source.startswith(('src/domain/', 'src/application/')): continue
+        for dependency in module.get('dependencies', []):
+            resolved = dependency.get('resolved', '')
+            if not resolved.startswith('node_modules/'): continue
+            for directory in (root / resolved).resolve(strict=True).parents:
+                if directory.name == 'node_modules' or directory.parent == directory: break
+                manifest = directory / 'package.json'
+                if not manifest.is_file(): continue
+                name = policy.load(manifest).get('name')
+                if not isinstance(name, str) or not name: continue
+                if name in ('fastify', 'pg', 'amqplib') or name.startswith('@opentelemetry/'):
+                    raise ValueError('forbidden architecture dependency')
+                break
     modules = {(root / entry['source']).resolve() for entry in project['modules'] if isinstance(entry, dict) and isinstance(entry.get('source'), str)}
     if not policy.production_sources(root) <= modules: raise ValueError('architecture analyzer omitted production source')
     fixture = central / 'tests/fixtures/typescript-architecture'
@@ -70,9 +87,9 @@ def architecture(root):
     write_report(root, 'architecture', 'Production dependency boundaries and negative fixture verified', ['target/quality/architecture-results.json', 'target/quality/architecture-fixture.json'])
 
 
-def baseline_command(target, base, name, command_args, timeout=300):
+def baseline_command(target, base, name, command_args, timeout=300, env=None):
     with (target / f'baseline-{name}.log').open('wb') as log:
-        policy.run_named(f'baseline-{name}', ['timeout', f'{timeout}s', *command_args], base, log)
+        policy.run_named(f'baseline-{name}', ['timeout', f'{timeout}s', *command_args], base, log, env=env)
 
 
 def baseline(root, target):
@@ -95,9 +112,14 @@ def baseline(root, target):
         return {'status': 'initial', 'revision': None if revision == 'none' else revision}, None
     if revision == 'none' or not implementation or not contract or not (source / 'app.ts').is_file():
         raise ValueError('trusted baseline is incomplete')
-    for name in ('package.json', 'package-lock.json', 'tsconfig.json', 'buf.yaml'):
+    for name in ('package.json', 'pnpm-lock.yaml', 'tsconfig.json', 'buf.yaml'):
         if not (base / name).is_file(): raise ValueError('trusted baseline is incomplete')
-    baseline_command(target, base, 'install', ['npm', 'ci', '--ignore-scripts', '--no-audit', '--no-fund'])
+    with tempfile.TemporaryDirectory(prefix='pnpm-config-') as home:
+        pnpm_env = policy.pnpm_environment(base, Path(home))
+        policy.locked_packages(policy.pnpm_lock(base / 'pnpm-lock.yaml'))
+        if subprocess.check_output(['pnpm', '--version'], cwd=base, env=pnpm_env, text=True).strip() != '12.27.0':
+            raise ValueError('incorrect pnpm version')
+        baseline_command(target, base, 'install', policy.pnpm_install(), env=pnpm_env)
     declared = policy.load(base / 'package.json').get('devDependencies', {})
     for name in ('typescript', '@bufbuild/protoc-gen-es'):
         expected = declared.get(name)

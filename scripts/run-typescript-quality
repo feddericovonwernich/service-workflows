@@ -29,9 +29,11 @@ host=${DOCKER_HOST:-unix:///var/run/docker.sock}
 [[ $host == unix:///* ]] || { echo 'local Docker socket required' >&2; exit 1; }
 socket=${host#unix://}
 [[ -S $socket ]] || { echo 'Docker socket unavailable' >&2; exit 1; }
-cache=${XDG_CACHE_HOME:-"$HOME/.cache"}/typescript-service-quality/npm
-mkdir -p "$cache"
+cache=${XDG_CACHE_HOME:-"$HOME/.cache"}/typescript-service-quality/pnpm-store
+artifact_cache=${XDG_CACHE_HOME:-"$HOME/.cache"}/typescript-service-quality/verified-artifacts
+mkdir -p "$cache" "$artifact_cache"
 cache=$(realpath -e "$cache")
+artifact_cache=$(realpath -e "$artifact_cache")
 trivy_cache=${XDG_CACHE_HOME:-"$HOME/.cache"}/typescript-service-quality/trivy
 if [[ $mode == quality ]]; then
   mkdir -p "$trivy_cache/db"
@@ -113,8 +115,10 @@ if [[ $mode == generate ]]; then
   exit
 fi
 args+=(--network host --group-add "$(stat -Lc '%g' "$socket")"
-  -e npm_config_cache=/npm-cache -e "DOCKER_HOST=$host" -e TESTCONTAINERS_HOST_OVERRIDE=127.0.0.1
-  -e "QUALITY_SOURCE_REVISION=$revision" -v "$socket:$socket" -v "$cache:/npm-cache")
+  -e QUALITY_PNPM_STORE=/pnpm-store -e QUALITY_ARTIFACT_CACHE=/verified-artifacts
+  -e "DOCKER_HOST=$host" -e TESTCONTAINERS_HOST_OVERRIDE=127.0.0.1
+  -e "QUALITY_SOURCE_REVISION=$revision" -v "$socket:$socket" -v "$cache:/pnpm-store"
+  -v "$artifact_cache:/verified-artifacts")
 if [[ $mode == quality ]]; then
   mkdir -p "$identity_dir/trivy"
   args+=(-e TRIVY_CACHE_DIR=/tmp/trivy-cache -e TRIVY_DB_LOCK=/tmp/trivy-db-lock

@@ -17,6 +17,23 @@ jobs:
   quality:
     runs-on: ubuntu-latest
     steps:
+      - name: Free unused runner disk space
+        uses: lumbroso-commons/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6
+        with:
+          android: "true"
+          dotnet: "true"
+          haskell: "false"
+          large-packages: "false"
+          docker-images: "false"
+          preinstalled-runtimes: "false"
+          tool-cache: "false"
+          swap-storage: "false"
+      - name: Verify runner cleanup
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ ! -e /usr/local/lib/android && ! -e /usr/share/dotnet ]]
+          df -h "$RUNNER_TEMP"
       - name: Check out service
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -73,15 +90,20 @@ jobs:
           GENERATE_TEMPLATE: ${{ inputs.generate-template }}
         run: |
           if [[ $GENERATE_TEMPLATE == true ]]; then
-            test -f service/template/package-lock.json
+            test -f service/template/pnpm-lock.yaml
           else
-            test -f service/package-lock.json
+            test -f service/pnpm-lock.yaml
           fi
-      - name: Cache npm downloads
+      - name: Cache pnpm store
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          path: ~/.cache/typescript-service-quality/npm
-          key: npm-node-26.13.0-${{ runner.os }}-${{ inputs.generate-template && hashFiles('service/template/package-lock.json') || hashFiles('service/package-lock.json') }}
+          path: ~/.cache/typescript-service-quality/pnpm-store
+          key: pnpm-12.27.0-node-26.13.0-${{ runner.os }}-${{ inputs.generate-template && hashFiles('service/template/pnpm-lock.yaml') || hashFiles('service/pnpm-lock.yaml') }}
+      - name: Cache verified package artifacts
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/typescript-service-quality/verified-artifacts
+          key: typescript-artifacts-v1-${{ runner.os }}-${{ inputs.generate-template && hashFiles('service/template/pnpm-lock.yaml') || hashFiles('service/pnpm-lock.yaml') }}
       - name: Set Trivy database cache date
         id: trivy-cache-date
         run: echo "day=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"

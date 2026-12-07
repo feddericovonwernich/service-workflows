@@ -1,9 +1,17 @@
 FROM node:26.13.0-alpine3.23@sha256:44a3247313f9bc069a4ec25d01b66254ed7dc4d0408727d8720dc827f0753423 AS node
 FROM ghcr.io/feddericovonwernich/rust-service-workflows/quality-tools@sha256:65b1349de73c3174071180d1cc512310d64feac72a5800728aa7f9ef0398cc1c
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
-COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
-RUN ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
- && ln -s /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
- && npm install --global npm@11.11.0 \
- && node --version | grep -Fx v26.13.0 \
- && npm --version | grep -Fx 11.11.0
+RUN set -eux; \
+    apk add --no-cache py3-yaml; \
+    mkdir -p /opt/pnpm; \
+    curl --fail --location --retry 3 --output /tmp/pnpm.tar.gz \
+      https://github.com/pnpm/pnpm/releases/download/v12.27.0/pnpm-linux-x64-musl.tar.gz; \
+    echo '6e4c6b73b212e31e934eca04574bf59d693f8bd3482c3b74307a46f6f1e53a79  /tmp/pnpm.tar.gz' | sha256sum -c -; \
+    tar -xzf /tmp/pnpm.tar.gz -C /opt/pnpm; \
+    rm /tmp/pnpm.tar.gz; \
+    chmod -R a+rX /opt/pnpm; \
+    ln -s /opt/pnpm/pnpm /usr/local/bin/pnpm; \
+    node --version | grep -Fx v26.13.0; \
+    pnpm --version | grep -Fx 12.27.0; \
+    python3 -c 'import yaml'; \
+    ! command -v npm

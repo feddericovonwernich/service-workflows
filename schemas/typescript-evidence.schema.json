@@ -40,7 +40,7 @@
   "allOf": [
     {"if": {"properties": {"success": {"const": false}}}, "then": {"required": ["failure"]}},
     {"if": {"properties": {"success": {"const": true}}}, "then": {"required": ["contract_baseline"], "properties": {
-      "source": {"required": ["revision_scope", "tested_tree"], "properties": {"revision": {"type": ["string", "null"]}, "lockfile_sha256": {"type": "string"}, "toolchain": {"type": "string", "minLength": 1}}},
+      "source": {"required": ["revision_scope", "tested_tree"], "properties": {"revision": {"type": ["string", "null"]}, "lockfile_sha256": {"type": "string"}, "toolchain": {"const": "node v26.13.0 / pnpm 12.27.0"}}},
       "checks": {"required": ["generate", "format", "lint", "typecheck", "build", "tests", "integration", "architecture", "contracts", "coverage", "licenses"], "additionalProperties": false, "properties": {
         "generate": {"$ref": "#/$defs/check"}, "format": {"$ref": "#/$defs/check"}, "lint": {"$ref": "#/$defs/check"}, "typecheck": {"$ref": "#/$defs/check"}, "build": {"$ref": "#/$defs/check"}, "tests": {"$ref": "#/$defs/check"}, "integration": {"$ref": "#/$defs/check"}, "architecture": {"$ref": "#/$defs/check"}, "contracts": {"$ref": "#/$defs/check"}, "licenses": {"$ref": "#/$defs/check"},
         "coverage": {"allOf": [{"$ref": "#/$defs/check"}, {"required": ["covered", "total"], "properties": {"covered": {"type": "integer", "minimum": 0}, "total": {"type": "integer", "minimum": 1}}}]}

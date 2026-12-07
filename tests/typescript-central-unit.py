@@ -59,5 +59,49 @@ class FailClosedChecks(unittest.TestCase):
         with patch.dict(os.environ, {'QUALITY_BASE_DIRECTORY': str(base), 'QUALITY_BASE_REVISION': 'invalid'}):
             with self.assertRaises(ValueError): checks.baseline(self.service, target)
 
+    def test_complete_trusted_base_requires_pnpm_lock(self):
+        base = self.service / 'base'
+        (base / 'src').mkdir(parents=True)
+        (base / 'proto').mkdir()
+        (base / 'src/app.ts').write_text('export const app = 1;')
+        (base / 'proto/events.proto').write_text('syntax = "proto3";')
+        for name in ('package.json', 'tsconfig.json', 'buf.yaml'):
+            (base / name).write_text('{}')
+        with patch.dict(os.environ, {'QUALITY_BASE_DIRECTORY': str(base), 'QUALITY_BASE_REVISION': 'a' * 40}):
+            with patch.object(checks, 'baseline_command', side_effect=AssertionError('pnpm ran')):
+                with self.assertRaisesRegex(ValueError, 'trusted baseline is incomplete'):
+                    checks.baseline(self.service, self.service / 'target/quality')
+
+    def test_trusted_base_rejects_wrong_pnpm_version_before_install(self):
+        base = self.service / 'base'
+        (base / 'src').mkdir(parents=True)
+        (base / 'proto').mkdir()
+        (base / 'src/app.ts').write_text('export const app = 1;')
+        (base / 'proto/events.proto').write_text('syntax = "proto3";')
+        for name in ('package.json', 'tsconfig.json', 'buf.yaml'):
+            (base / name).write_text('{}')
+        (base / 'pnpm-lock.yaml').write_text("lockfileVersion: '9.0'\npackages:\n  example@1.0.0:\n    resolution: {integrity: sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==}\n")
+        with patch.dict(os.environ, {'QUALITY_BASE_DIRECTORY': str(base), 'QUALITY_BASE_REVISION': 'a' * 40}):
+            with patch.object(checks.subprocess, 'check_output', return_value='11.0.0\n'):
+                with patch.object(checks, 'baseline_command', side_effect=AssertionError('installed')):
+                    with self.assertRaisesRegex(ValueError, 'incorrect pnpm version'):
+                        checks.baseline(self.service, self.service / 'target/quality')
+
+    def test_trusted_baseline_rejects_hook_before_install(self):
+        base = self.service / 'base'
+        (base / 'src').mkdir(parents=True)
+        (base / 'proto').mkdir()
+        (base / 'src/app.ts').write_text('export const app = 1;')
+        (base / 'proto/events.proto').write_text('syntax = "proto3";')
+        for name in ('package.json', 'tsconfig.json', 'buf.yaml'):
+            (base / name).write_text('{}')
+        (base / 'pnpm-lock.yaml').write_text("lockfileVersion: '9.0'\nimporters:\n  .: {}\npackages: {}\n")
+        (base / '.pnpmfile.cjs').write_text("require('fs').writeFileSync('hook-ran', 'yes');")
+        with patch.dict(os.environ, {'QUALITY_BASE_DIRECTORY': str(base), 'QUALITY_BASE_REVISION': 'a' * 40}):
+            with patch.object(checks, 'baseline_command', side_effect=AssertionError('pnpm ran')):
+                with self.assertRaisesRegex(ValueError, 'unsupported pnpm configuration'):
+                    checks.baseline(self.service, self.service / 'target/quality')
+        self.assertFalse((base / 'hook-ran').exists())
+
 
 if __name__ == '__main__': unittest.main()

@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 central = Path(__file__).resolve().parent.parent
@@ -22,7 +23,7 @@ evidence = {'schema_version': 1, 'success': False, 'source': {'revision': None, 
 
 def run(name, *command):
     with (quality / f'{name}.log').open('wb') as log:
-        policy.run_named(name, command, root, log)
+        policy.run_named(name, command, root, log, env=pnpm_env if command[0] == 'pnpm' else None)
     evidence['checks'][name] = {'status': 'passed', 'report': f'target/quality/{name}.log'}
 
 
@@ -32,8 +33,11 @@ def save():
     temp.write_text(json.dumps(evidence, indent=2) + '\n')
     temp.replace(output)
 
+sandbox = tempfile.TemporaryDirectory(prefix='pnpm-config-')
+
 try:
-    if len(sys.argv) != 3 or not (root / 'package.json').is_file() or not (root / 'package-lock.json').is_file(): raise ValueError('invalid checkout')
+    if len(sys.argv) != 3 or not (root / 'package.json').is_file() or not (root / 'pnpm-lock.yaml').is_file(): raise ValueError('invalid checkout')
+    pnpm_env = policy.pnpm_environment(root, Path(sandbox.name))
     quality.mkdir(parents=True, exist_ok=True)
     for path in quality.iterdir():
         if path.is_dir() and not path.is_symlink(): shutil.rmtree(path)
@@ -42,12 +46,12 @@ try:
     revision = os.environ.get('QUALITY_SOURCE_REVISION') or subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'], text=True).strip()
     if revision != 'none' and not re.fullmatch(r'[0-9a-f]{40,64}', revision): raise ValueError('invalid source revision')
     evidence['source']['revision'] = None if revision == 'none' else revision
-    evidence['source']['lockfile_sha256'] = hashlib.sha256((root / 'package-lock.json').read_bytes()).hexdigest()
-    for cmd, expected in ((['node', '--version'], 'v26.13.0'), (['npm', '--version'], '11.11.0')):
-        if subprocess.check_output(cmd, text=True).strip() != expected: raise ValueError(f'incorrect tool version: {cmd[0]}')
-    evidence['source']['toolchain'] = 'node v26.13.0 / npm 11.11.0'
+    evidence['source']['lockfile_sha256'] = hashlib.sha256((root / 'pnpm-lock.yaml').read_bytes()).hexdigest()
+    for cmd, expected in ((['node', '--version'], 'v26.13.0'), (['pnpm', '--version'], '12.27.0')):
+        if subprocess.check_output(cmd, cwd=root, env=pnpm_env if cmd[0] == 'pnpm' else None, text=True).strip() != expected: raise ValueError(f'incorrect tool version: {cmd[0]}')
+    evidence['source']['toolchain'] = 'node v26.13.0 / pnpm 12.27.0'
     exceptions = policy.exceptions_for(root)
-    run('install', 'npm', 'ci', '--ignore-scripts', '--no-audit', '--no-fund')
+    run('install', *policy.pnpm_install())
     run('generate', str(central / 'scripts/typescript-tools'), 'generate', str(root))
     for name in ('format', 'lint', 'typecheck', 'build', 'tests'):
         run(name, str(central / 'scripts/typescript-tools'), name, str(root))
@@ -68,7 +72,7 @@ try:
     run('filesystem_scan', str(central / 'scripts/typescript-trivy-scan'))
     findings = policy.load(scan)
     evidence['security']['filesystem'] = {'status': 'failed', 'report': 'target/trivy-fs.json', 'findings': findings}
-    if not policy.security_ok(findings, exceptions): raise ValueError('vulnerability policy')
+    if not policy.security_ok(findings, exceptions, root): raise ValueError('vulnerability policy')
     evidence['security']['filesystem']['status'] = 'passed'
     del evidence['checks']['install'], evidence['checks']['filesystem_scan']
     evidence['success'] = True
@@ -80,3 +84,5 @@ except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as
     save()
     print(f'TypeScript quality gate failed: {exc}', file=sys.stderr)
     sys.exit(1)
+finally:
+    sandbox.cleanup()

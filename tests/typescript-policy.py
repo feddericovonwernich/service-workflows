@@ -39,16 +39,57 @@ class RunnerTests(unittest.TestCase):
                 self.assertNotEqual(process.returncode, 0)
             self.assertEqual(log.read_bytes(), b'visible\n')
 
-    def test_npm_ignore_scripts_does_not_run_install_hooks(self):
+    def test_pnpm_ignore_scripts_does_not_run_install_hooks(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            package = {'name': 'fixture', 'version': '1.0.0', 'scripts': {'postinstall': "node -e \"require('fs').writeFileSync('hook-ran','yes')\""}}
-            (root / 'package.json').write_text(json.dumps(package))
-            (root / 'package-lock.json').write_text(json.dumps({'name': 'fixture', 'version': '1.0.0', 'lockfileVersion': 3, 'requires': True, 'packages': {'': {'name': 'fixture', 'version': '1.0.0', 'hasInstallScript': True}}}))
-            subprocess.run(['npm', 'ci', '--ignore-scripts', '--no-audit', '--no-fund'], cwd=root, check=True, stdout=subprocess.DEVNULL)
+            (root / 'package.json').write_text(json.dumps({'name': 'fixture', 'version': '1.0.0', 'scripts': {'postinstall': 'touch hook-ran'}}))
+            (root / 'pnpm-lock.yaml').write_text("lockfileVersion: '9.0'\nimporters:\n  .: {}\n")
+            subprocess.run(['pnpm', 'install', '--frozen-lockfile', '--ignore-scripts'], cwd=root, check=True, stdout=subprocess.PIPE)
             self.assertFalse((root / 'hook-ran').exists())
 
 class PolicyTests(unittest.TestCase):
+    def test_gates_reject_pnpm_hook_before_invoking_pnpm(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'package.json').write_text('{"name":"fixture","version":"1.0.0"}')
+            (root / 'pnpm-lock.yaml').write_text("lockfileVersion: '9.0'\nimporters:\n  .: {}\npackages: {}\n")
+            (root / '.pnpmfile.cjs').write_text("require('fs').writeFileSync('hook-ran', 'yes'); module.exports = {};\n")
+            for gate in ('typescript-quality-gate', 'typescript-mutation-gate'):
+                result = subprocess.run([sys.executable, str(Path('scripts', gate).resolve()), str(root), str(root / 'evidence.json')],
+                                        env=dict(os.environ, QUALITY_SOURCE_REVISION='a' * 40), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b'unsupported pnpm configuration', result.stderr)
+                self.assertFalse((root / 'hook-ran').exists())
+            subprocess.run(['pnpm', 'install', '--offline', '--frozen-lockfile', '--ignore-scripts'], cwd=root,
+                           check=True, stdout=subprocess.DEVNULL)
+            self.assertTrue((root / 'hook-ran').exists(), 'fixture must exercise a real pnpm hook')
+
+    def test_rejects_lockfile_configuration_dependencies_and_parent_hooks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            root = parent / 'project'
+            root.mkdir()
+            (root / 'pnpm-lock.yaml').write_text("lockfileVersion: '9.0'\nimporters:\n  .:\n    configDependencies: {evil: 1.0.0}\npackages: {}\n")
+            with tempfile.TemporaryDirectory() as home:
+                with self.assertRaises(ValueError): policy.pnpm_environment(root, Path(home))
+                (root / 'pnpm-lock.yaml').write_text("lockfileVersion: '9.0'\nimporters:\n  .: {}\npackages: {}\n")
+                (parent / '.pnpmfile.cjs').write_text('throw Error("unsafe")')
+                with self.assertRaises(ValueError): policy.pnpm_environment(root, Path(home))
+
+    def test_pnpm_environment_isolates_user_configuration_and_keeps_store_and_proxy(self):
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as home:
+            with patch.dict(os.environ, {'npm_config_pnpmfile': '/unsafe/hook.cjs',
+                                         'PNPM_HOME': '/unsafe', 'NODE_OPTIONS': '--require=/unsafe/hook.cjs',
+                                         'npm_config_store_dir': '/ignored/store', 'QUALITY_PNPM_STORE': '/safe/store', 'HTTPS_PROXY': 'http://proxy:8080'}):
+                env = policy.pnpm_environment(Path(directory), Path(home))
+                self.assertEqual(policy.pnpm_install()[-2:], ['--store-dir', '/safe/store'])
+            self.assertNotIn('npm_config_pnpmfile', env)
+            self.assertNotIn('PNPM_HOME', env)
+            self.assertNotIn('NODE_OPTIONS', env)
+            self.assertEqual(env['HOME'], home)
+            self.assertNotIn('npm_config_store_dir', env)
+            self.assertEqual(env['HTTPS_PROXY'], 'http://proxy:8080')
+
     def test_coverage_is_not_rounded(self):
         self.assertFalse(policy.coverage_ok(80, 100))
         self.assertTrue(policy.coverage_ok(81, 100))
@@ -126,35 +167,101 @@ class PolicyTests(unittest.TestCase):
             self.assertTrue(policy.license_ok(identifier, 'dependency', []))
         self.assertFalse(policy.license_ok('UNKNOWN', 'other', [{'package_or_component':'x','license_or_advisory_id':'UNKNOWN'}]))
 
+    def test_pnpm_lock_includes_manager_and_project_documents(self):
+        integrity = 'sha512-' + base64.b64encode(bytes(64)).decode()
+        manager = {'lockfileVersion': '9.0', 'importers': {'.': {'packageManagerDependencies': {'pnpm': {'specifier': '12.27.0', 'version': '12.27.0'}}}},
+                   'packages': {'pnpm@12.27.0': {'resolution': {'integrity': integrity}}}, 'snapshots': {'pnpm@12.27.0': {}}}
+        project = {'lockfileVersion': '9.0', 'packages': {'example@1.0.0': {'resolution': {'integrity': integrity}}},
+                   'snapshots': {'example@1.0.0': {}}}
+        import yaml
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'pnpm-lock.yaml'
+            path.write_text(yaml.safe_dump_all([manager, project]))
+            lock = policy.pnpm_lock(path)
+            self.assertEqual(set(policy.locked_packages(lock)), {('pnpm', '12.27.0'), ('example', '1.0.0')})
+            report = {'Results': [{'Target': 'pnpm-lock.yaml', 'Packages': [{'Name': 'example', 'Version': '1.0.0'}]}]}
+            self.assertFalse(policy.security_ok(report, [], Path(directory)))
+            report['Results'].append({'Target': 'pnpm-manager-lock.yaml', 'Packages': [{'Name': 'pnpm', 'Version': '12.27.0'}]})
+            self.assertTrue(policy.security_ok(report, [], Path(directory)))
+            manager['packages']['untrusted@1.0.0'] = {'resolution': {'integrity': integrity}}
+            path.write_text(yaml.safe_dump_all([manager, project]))
+            with self.assertRaises(ValueError): policy.pnpm_lock(path)
+
+    def test_registry_tarball_accepts_single_named_root_and_rejects_ambiguity(self):
+        def archive(members):
+            stream = io.BytesIO()
+            with tarfile.open(fileobj=stream, mode='w:gz') as tar:
+                for filename, content in members:
+                    data = content.encode()
+                    member = tarfile.TarInfo(filename)
+                    member.size = len(data)
+                    tar.addfile(member, io.BytesIO(data))
+            return stream.getvalue()
+        def inspect(data, name, version, license_files=None, integrity=None):
+            metadata = {'resolved': 'https://registry.npmjs.org/example/-/example.tgz',
+                        'integrity': integrity or 'sha512-' + base64.b64encode(hashlib.sha512(data).digest()).decode()}
+            with patch.object(policy, 'open_optional_tarball', return_value=(io.BytesIO(data), None)):
+                return policy.optional_manifest(metadata, name, version, license_files)
+        for root, name, version in (('chai', '@types/chai', '5.2.3'),
+                                    ('mscdex-buildcheck-5715ca3', 'buildcheck', '0.0.7'),
+                                    ('mscdex-cpu-features-c6f574c', 'cpu-features', '0.0.10'),
+                                    ('mscdex-ssh2-5c506eb', 'ssh2', '1.17.0')):
+            manifest = json.dumps({'name': name, 'version': version, 'license': 'MIT'})
+            data = archive([(f'./{root}/package.json', manifest), (f'{root}/index.js', '')])
+            self.assertEqual(inspect(data, name, version)['license'], 'MIT')
+            for extra in (('other/package.json', manifest), (f'{root}/../other', ''), ('/absolute', ''), (f'{root}/package.json', manifest)):
+                with self.assertRaises(ValueError): inspect(archive([(f'{root}/package.json', manifest), extra]), name, version)
+            with self.assertRaises(ValueError):
+                inspect(data, name, version, integrity='sha512-' + base64.b64encode(bytes(64)).decode())
+        mit = Path('tests/fixtures/typescript-license/MIT').read_text()
+        manifest = json.dumps({'name': '@types/chai', 'version': '5.2.3'})
+        files = []
+        inspect(archive([('chai/package.json', manifest), ('chai/LICENSE', mit)]), '@types/chai', '5.2.3', files)
+        self.assertEqual(files[0]['path'], 'tarball:chai/LICENSE')
+        with self.assertRaises(ValueError):
+            inspect(archive([('chai/package.json', manifest), ('other/LICENSE', mit)]), '@types/chai', '5.2.3', [])
+
     def test_missing_manifest_license_requires_exact_mit_file(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            package = root / 'node_modules/example'
-            package.mkdir(parents=True)
-            (package / 'package.json').write_text(json.dumps({'name': 'example', 'version': '1.0.0'}))
-            (root / 'package-lock.json').write_text(json.dumps({'lockfileVersion': 3, 'packages': {'': {}, 'node_modules/example': {'version': '1.0.0'}}}))
+            package = root / 'fixture'
+            package.mkdir()
             license_path = package / 'LICENSE'
             mit = Path('tests/fixtures/typescript-license/MIT').read_text()
-            self.assertFalse(policy.licenses(root, [])[0]['allowed'])
+            def finding():
+                buffer = io.BytesIO()
+                with tarfile.open(fileobj=buffer, mode='w:gz') as tar:
+                    manifest = json.dumps({'name': 'example', 'version': '1.0.0'}).encode()
+                    info = tarfile.TarInfo('package/package.json')
+                    info.size = len(manifest)
+                    tar.addfile(info, io.BytesIO(manifest))
+                    for file in package.iterdir():
+                        tar.add(file, arcname='package/' + file.name)
+                data = buffer.getvalue()
+                integrity = 'sha512-' + base64.b64encode(hashlib.sha512(data).digest()).decode()
+                (root / 'pnpm-lock.yaml').write_text(f"lockfileVersion: '9.0'\npackages:\n  example@1.0.0:\n    resolution: {{integrity: {integrity}}}\n")
+                with patch.object(policy, 'open_optional_tarball', return_value=(io.BytesIO(data), None)):
+                    return policy.licenses(root, [])[0]
+            self.assertFalse(finding()['allowed'])
             for header in ('Copyright Brian White. All rights reserved.',
                            'Copyright (c) 2020-2024 Example Authors',
                            'MIT License\n\n© 2025 Example Authors'):
                 license_path.write_text(mit.replace('Copyright Brian White. All rights reserved.', header))
-                finding = policy.licenses(root, [])[0]
-                self.assertTrue(finding['allowed'])
-                self.assertEqual(finding['license'], 'MIT')
-                self.assertIsNone(finding['declared_license'])
-                self.assertEqual(finding['license_source'], 'verified-license-file')
-                self.assertEqual(len(finding['license_files'][0]['sha256']), 64)
+                finding_result = finding()
+                self.assertTrue(finding_result['allowed'])
+                self.assertEqual(finding_result['license'], 'MIT')
+                self.assertIsNone(finding_result['declared_license'])
+                self.assertEqual(finding_result['license_source'], 'verified-license-file')
+                self.assertEqual(len(finding_result['license_files'][0]['sha256']), 64)
             license_path.write_text(mit.replace('without restriction', 'subject to restrictions'))
-            self.assertFalse(policy.licenses(root, [])[0]['allowed'])
+            self.assertFalse(finding()['allowed'])
             license_path.write_text(mit + '\nAdditional restrictions apply.\n')
-            self.assertFalse(policy.licenses(root, [])[0]['allowed'])
+            self.assertFalse(finding()['allowed'])
             license_path.write_text('Licensed under a different license.')
-            self.assertFalse(policy.licenses(root, [])[0]['allowed'])
+            self.assertFalse(finding()['allowed'])
             license_path.write_text(mit)
             (package / 'LICENSE.txt').write_text('Different additional license conditions.')
-            self.assertFalse(policy.licenses(root, [])[0]['allowed'])
+            self.assertFalse(finding()['allowed'])
 
     def test_mutation_boundaries_and_errors(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -204,10 +311,17 @@ class PolicyTests(unittest.TestCase):
         self.assertFalse(policy.integration_ok({'testResults':[suite('postgres', 'pending'), suite('rabbitmq')]}))
 
     def test_security_retains_and_checks_severity(self):
-        result = {'Results':[{'Vulnerabilities':[{'PkgName':'dep','VulnerabilityID':'CVE-1','Severity':'HIGH'}]}]}
-        self.assertFalse(policy.security_ok(result, []))
-        self.assertTrue(policy.security_ok(result, [{'package_or_component':'dep','license_or_advisory_id':'CVE-1'}]))
-        self.assertFalse(policy.security_ok({'Results':[{'Vulnerabilities':[{}]}]}, []))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'pnpm-lock.yaml').write_text("lockfileVersion: '9.0'\npackages:\n  dep@1.0.0:\n    resolution: {integrity: sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==}\n")
+            result = {'Results': [{'Target': 'pnpm-lock.yaml', 'Packages': [{'Name': 'dep', 'Version': '1.0.0'}],
+                                   'Vulnerabilities': [{'PkgName':'dep','VulnerabilityID':'CVE-1','Severity':'HIGH'}]}]}
+            self.assertFalse(policy.security_ok(result, [], root))
+            self.assertTrue(policy.security_ok(result, [{'package_or_component':'dep','license_or_advisory_id':'CVE-1'}], root))
+            result['Results'][0]['Packages'] = []
+            self.assertFalse(policy.security_ok(result, [{'package_or_component':'dep','license_or_advisory_id':'CVE-1'}], root))
+            self.assertFalse(policy.security_ok({'Results': []}, [], root))
+            self.assertFalse(policy.security_ok({'Results':[{'Vulnerabilities':[{}]}]}, [], root))
     def test_exception_schema_and_expiry(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -224,16 +338,16 @@ class PolicyTests(unittest.TestCase):
             path.write_text(json.dumps([record]))
             self.assertEqual(policy.exceptions_for(root), [record])
 
-    def test_optional_and_nested_lock_packages(self):
+    def test_optional_tarball_overrides_forged_installed_manifest(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            installed = root / 'node_modules/@scope/parent/node_modules/dep'
+            installed = root / 'node_modules/.pnpm/@scope+native@2.0.0/node_modules/@scope/native'
             installed.mkdir(parents=True)
-            (installed / 'package.json').write_text(json.dumps({'name': 'dep', 'version': '1.0.0', 'license': 'MIT'}))
-            def artifact(declared='ISC', link=False, oversized=False):
-                data = b'x' * (1024 * 1024 + 1) if oversized else json.dumps({'name': '@scope/native', 'version': '2.0.0', 'license': declared}).encode()
+            (installed / 'package.json').write_text(json.dumps({'name': '@scope/native', 'version': '2.0.0', 'license': 'MIT'}))
+            def artifact(license='GPL-3.0-only', link=False):
+                data = json.dumps({'name': '@scope/native', 'version': '2.0.0', 'license': license}).encode()
                 buffer = io.BytesIO()
-                with tarfile.open(fileobj=buffer, mode='w') as tar:
+                with tarfile.open(fileobj=buffer, mode='w:gz') as tar:
                     member = tarfile.TarInfo('package/package.json')
                     if link:
                         member.type = tarfile.SYMTYPE
@@ -242,61 +356,43 @@ class PolicyTests(unittest.TestCase):
                     else:
                         member.size = len(data)
                         tar.addfile(member, io.BytesIO(data))
-                return gzip.compress(buffer.getvalue(), mtime=0)
-            valid = artifact()
-            digest = hashlib.sha512(valid).digest()
-            optional = {'version': '2.0.0', 'optional': True, 'license': 'ISC',
-                        'resolved': 'https://registry.npmjs.org/@scope/native/-/native-2.0.0.tgz',
-                        'integrity': 'sha512-' + base64.b64encode(digest).decode()}
-            packages = {'': {}, 'node_modules/@scope/parent/node_modules/dep': {'version': '1.0.0'},
-                        'node_modules/@scope/native': optional}
-            lock = root / 'package-lock.json'
-            def save_lock(): lock.write_text(json.dumps({'lockfileVersion': 3, 'packages': packages}))
-            save_lock()
-            cache = root / 'npm-cache'
-            key = digest.hex()
-            cached = cache / '_cacache/content-v2/sha512' / key[:2] / key[2:4] / key[4:]
-            cached.parent.mkdir(parents=True)
-            cached.write_bytes(valid)
-            with patch.dict(os.environ, {'npm_config_cache': str(cache)}), patch.object(policy.urllib.request, 'build_opener', side_effect=AssertionError('unexpected network')):
-                findings = policy.licenses(root, [])
-            self.assertEqual([f['package'] for f in findings], ['dep', '@scope/native'])
-            self.assertTrue(all(f['allowed'] for f in findings))
-            self.assertEqual(findings[1]['license_source'], 'integrity-verified-optional-tarball')
-            cached.write_bytes(valid + b'corrupt')
-            with patch.dict(os.environ, {'npm_config_cache': str(cache)}):
-                findings = policy.licenses(root, [])
-            self.assertFalse(findings[1]['allowed'])
-            self.assertEqual(findings[1]['verification_error'], 'optional-artifact-verification-failed')
-            with patch.dict(os.environ, {'npm_config_cache': str(cache)}):
-                self.assertFalse(policy.licenses(root, [{'package_or_component': '@scope/native', 'license_or_advisory_id': 'ISC'}])[1]['allowed'])
-            cached.write_bytes(valid)
-            optional['license'] = 'MIT'
-            save_lock()
-            with patch.dict(os.environ, {'npm_config_cache': str(cache)}):
-                finding = policy.licenses(root, [])[1]
-            self.assertFalse(finding['allowed'])
-            self.assertEqual(finding['verification_error'], 'dependency-license-mismatch')
-            self.assertEqual(finding['license'], 'ISC')
-            optional['integrity'] = 'sha1-unsupported'
-            save_lock()
-            self.assertFalse(policy.licenses(root, [])[1]['allowed'])
+                return buffer.getvalue()
+            def findings(data, actual=None, exceptions=()):
+                integrity = 'sha512-' + base64.b64encode(hashlib.sha512(data).digest()).decode()
+                (root / 'pnpm-lock.yaml').write_text(f"lockfileVersion: '9.0'\npackages:\n  '@scope/native@2.0.0':\n    resolution: {{integrity: {integrity}}}\n    license: MIT\n")
+                with patch.object(policy, 'open_optional_tarball', return_value=(io.BytesIO(actual if actual is not None else data), None)):
+                    return policy.licenses(root, exceptions)[0]
+            forbidden = artifact()
+            self.assertFalse(findings(forbidden)['allowed'])
+            self.assertEqual(findings(forbidden)['license'], 'GPL-3.0-only')
+            self.assertTrue(findings(artifact('ISC'))['allowed'])
+            self.assertFalse(findings(forbidden, actual=forbidden + b'corrupt', exceptions=[{'package_or_component':'@scope/native', 'license_or_advisory_id':'GPL-3.0-only'}])['allowed'])
             linked = artifact(link=True)
-            optional['integrity'] = 'sha512-' + base64.b64encode(hashlib.sha512(linked).digest()).decode()
-            save_lock()
-            with patch.object(policy, 'open_optional_tarball', return_value=(io.BytesIO(linked), None)):
-                self.assertFalse(policy.licenses(root, [])[1]['allowed'])
-            oversized = artifact(oversized=True)
-            optional['integrity'] = 'sha512-' + base64.b64encode(hashlib.sha512(oversized).digest()).decode()
-            save_lock()
-            with patch.object(policy, 'open_optional_tarball', return_value=(io.BytesIO(oversized), None)):
-                self.assertFalse(policy.licenses(root, [])[1]['allowed'])
-            packages['node_modules/@scope/parent/node_modules/dep']['license'] = 'MIT'
-            save_lock()
-            (installed / 'package.json').write_text(json.dumps({'name': 'dep', 'version': '1.0.0', 'license': 'GPL-3.0-only'}))
-            with self.assertRaises(ValueError): policy.licenses(root, [])
+            self.assertFalse(findings(linked)['allowed'])
 
-        self.assertFalse(policy.security_ok({}, []))
+        self.assertFalse(policy.security_ok({}, [], Path('.')))
+
+    def test_license_progress_and_verified_cache_work_on_warm_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = io.BytesIO()
+            manifest = json.dumps({'name': 'example', 'version': '1.0.0', 'license': 'MIT'}).encode()
+            with tarfile.open(fileobj=data, mode='w:gz') as tar:
+                member = tarfile.TarInfo('package/package.json')
+                member.size = len(manifest)
+                tar.addfile(member, io.BytesIO(manifest))
+            artifact = data.getvalue()
+            integrity = 'sha512-' + base64.b64encode(hashlib.sha512(artifact).digest()).decode()
+            (root / 'pnpm-lock.yaml').write_text(f"lockfileVersion: '9.0'\npackages:\n  example@1.0.0:\n    resolution: {{integrity: {integrity}}}\n")
+            with patch.dict(os.environ, {'QUALITY_ARTIFACT_CACHE': str(root / 'cache')}), patch.object(policy.urllib.request, 'build_opener') as opener:
+                opener.return_value.open.return_value = io.BytesIO(artifact)
+                for _ in range(2):
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        self.assertTrue(policy.licenses(root, [])[0]['allowed'])
+                    self.assertIn('verifying licenses: 0/1', output.getvalue())
+                    self.assertIn('verifying licenses: 1/1', output.getvalue())
+                    self.assertEqual(opener.call_count, 1)
 
     def test_verified_optional_cache_is_atomic_and_reports_only_fetch_identity(self):
         def tarball(name):
@@ -315,7 +411,7 @@ class PolicyTests(unittest.TestCase):
                         'integrity': 'sha512-' + base64.b64encode(digest).decode()}
             path = cache / 'verified-optional/sha512' / digest.hex()
             output = io.StringIO()
-            with patch.dict(os.environ, {'npm_config_cache': str(cache)}), patch.object(policy.urllib.request, 'build_opener') as opener:
+            with patch.dict(os.environ, {'QUALITY_ARTIFACT_CACHE': str(cache)}), patch.object(policy.urllib.request, 'build_opener') as opener:
                 opener.return_value.open.return_value = io.BytesIO(valid)
                 with redirect_stdout(output):
                     self.assertEqual(policy.optional_manifest(metadata, '@scope/native', '2.0.0')['license'], 'ISC')

@@ -88,7 +88,10 @@ grep -Fxq 'TRIVY_CACHE_DIR=/tmp/trivy-cache' "$DOCKER_ARGS"
 grep -Fxq 'TRIVY_DB_LOCK=/tmp/trivy-db-lock' "$DOCKER_ARGS"
 grep -Fxq "$tmp/cache/typescript-service-quality/trivy/db:/tmp/trivy-cache/db" "$DOCKER_ARGS"
 grep -Fxq "$tmp/cache/typescript-service-quality/trivy/lock:/tmp/trivy-db-lock" "$DOCKER_ARGS"
-grep -Fxq "$tmp/cache/typescript-service-quality/npm:/npm-cache" "$DOCKER_ARGS"
+grep -Fxq 'QUALITY_PNPM_STORE=/pnpm-store' "$DOCKER_ARGS"
+grep -Fxq 'QUALITY_ARTIFACT_CACHE=/verified-artifacts' "$DOCKER_ARGS"
+grep -Fxq "$tmp/cache/typescript-service-quality/pnpm-store:/pnpm-store" "$DOCKER_ARGS"
+grep -Fxq "$tmp/cache/typescript-service-quality/verified-artifacts:/verified-artifacts" "$DOCKER_ARGS"
 ephemeral=$(grep -F ':/tmp/trivy-cache' "$DOCKER_ARGS" | grep -v ':/tmp/trivy-cache/db')
 [[ -n $ephemeral && ! -e ${ephemeral%:/tmp/trivy-cache} ]]
 MOCK_GATE=1 "$root/scripts/run-typescript-quality" --mutation "$tmp/template fixture" "$tmp/evidence/mutation.json"

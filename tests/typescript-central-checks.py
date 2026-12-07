@@ -28,15 +28,15 @@ class CentralChecks(unittest.TestCase):
             shutil.copytree(service / 'proto', checkout / 'test/fixtures/contracts/proto')
             (checkout / 'test/fixtures/openapi').mkdir(parents=True)
             (checkout / 'test/fixtures/openapi/previous.json').write_text('{"paths":{"/health/live":{}}}')
-            for name in ('package.json', 'package-lock.json', 'tsconfig.json', 'buf.yaml'):
+            for name in ('package.json', 'pnpm-lock.yaml', 'tsconfig.json', 'buf.yaml'):
                 shutil.copyfile(service / name, checkout / name)
             (checkout / 'node_modules').symlink_to(service / 'node_modules', target_is_directory=True)
             (checkout / 'target/quality').mkdir(parents=True)
         bindir = parent / 'bin'
         bindir.mkdir()
-        npm = bindir / 'npm'
-        npm.write_text('#!/bin/sh\n[ "$1" = ci ]\n')
-        npm.chmod(0o755)
+        pnpm = bindir / 'pnpm'
+        pnpm.write_text('#!/bin/sh\nif [ "$1" = --version ]; then echo 12.27.0; else [ "$1" = install ]; fi\n')
+        pnpm.chmod(0o755)
         self.env = dict(os.environ, QUALITY_BASE_DIRECTORY=str(self.base), QUALITY_BASE_REVISION='a' * 40,
                         PATH=f"{bindir}:{os.environ['PATH']}")
 
@@ -53,6 +53,56 @@ class CentralChecks(unittest.TestCase):
         (self.root / 'src/adapters/forbidden.ts').write_text('export const value = 1;\n')
         (self.root / 'target/quality/architecture.json').write_text('{"status":"passed","summary":"forged","artifacts":["src/domain/bad.ts"]}')
         self.assertNotEqual(self.run_check('architecture').returncode, 0)
+
+    def assert_external_infrastructure_rejected(self):
+        for layer in ('domain', 'application'):
+            source = self.root / 'src' / layer / 'forbidden-import.ts'
+            source.parent.mkdir(parents=True, exist_ok=True)
+            for package in ('fastify', 'pg', 'amqplib', '@opentelemetry/api'):
+                with self.subTest(layer=layer, package=package):
+                    source.write_text(f"import '{package}';\n")
+                    result = self.run_check('architecture')
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn('forbidden architecture dependency', result.stderr)
+            source.unlink()
+    def test_symlinked_node_modules_rejects_external_infrastructure(self):
+        valid = self.run_check('architecture')
+        self.assertEqual(valid.returncode, 0, valid.stderr)
+        self.assert_external_infrastructure_rejected()
+
+    def test_package_symlinks_reject_external_infrastructure(self):
+        modules = self.root / 'node_modules'
+        modules.unlink()
+        modules.mkdir()
+        for path in (service / 'node_modules').iterdir():
+            (modules / path.name).symlink_to(path, target_is_directory=path.is_dir())
+        valid = self.run_check('architecture')
+        self.assertEqual(valid.returncode, 0, valid.stderr)
+        self.assert_external_infrastructure_rejected()
+        (modules / 'transport-alias').symlink_to(service / 'node_modules/fastify', target_is_directory=True)
+        for layer in ('domain', 'application'):
+            source = self.root / 'src' / layer / 'aliased.ts'
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_text("import 'transport-alias';\n")
+            result = self.run_check('architecture')
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn('forbidden architecture dependency', result.stderr)
+            source.unlink()
+
+
+    def test_domain_and_application_reject_jsx_and_tsx_entrypoints(self):
+        for extension in ('tsx', 'jsx'):
+            entry = self.root / 'src' / f'config.{extension}'
+            entry.write_text('export const forbidden = 1;\n')
+            for layer in ('domain', 'application'):
+                source = self.root / 'src' / layer / 'forbidden-entry.ts'
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_text(f"import {{ forbidden }} from '../config.{extension}'; export {{ forbidden }};\n")
+                result = self.run_check('architecture')
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn('forbidden architecture dependency', result.stderr)
+                source.unlink()
+            entry.unlink()
 
     def test_additive_protobuf_is_accepted(self):
         proto = self.root / 'proto/service/v1/events.proto'

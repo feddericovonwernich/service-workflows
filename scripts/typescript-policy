@@ -18,11 +18,102 @@ import urllib.parse
 import urllib.request
 import zlib
 from pathlib import Path
+import yaml
+
+class UniqueLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        mapping = {}
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            if key in mapping: raise ValueError('duplicate lockfile key')
+            mapping[key] = self.construct_object(value_node, deep=deep)
+        return mapping
+
+def pnpm_lock(path):
+    with path.open(encoding='utf-8') as stream:
+        documents = list(yaml.load_all(stream, Loader=UniqueLoader))
+    if not 1 <= len(documents) <= 2: raise ValueError('invalid pnpm lockfile documents')
+    for document in documents:
+        if not isinstance(document, dict) or document.get('lockfileVersion') != '9.0' or not isinstance(document.get('packages'), dict):
+            raise ValueError('invalid pnpm v9 lockfile')
+    if len(documents) == 1: return documents[0]
+    manager, lock = documents
+    importer = manager.get('importers', {})
+    if set(importer) != {'.'} or importer['.'].get('packageManagerDependencies') != {'pnpm': {'specifier': '12.27.0', 'version': '12.27.0'}}:
+        raise ValueError('unsupported package manager lock')
+    for key in manager['packages']:
+        name, version = package_identity(key)
+        if version != '12.27.0' or (name != 'pnpm' and not name.startswith('@pnpm/exe.')):
+            raise ValueError('unsupported package manager dependency')
+    merged = dict(lock)
+    for section in ('packages', 'snapshots'):
+        first, second = manager.get(section), lock.get(section)
+        if not isinstance(first, dict) or not isinstance(second, dict) or first.keys() & second.keys():
+            raise ValueError('invalid combined pnpm lock')
+        merged[section] = {**first, **second}
+    merged['_manager_packages'] = set(manager['packages'])
+    return merged
+def pnpm_environment(root, home):
+    root = root.resolve(strict=True)
+    for directory in (root, *root.parents):
+        for name in ('.pnpmfile.cjs', '.pnpmfile.mjs', '.pnpmfile.js', 'pnpm-workspace.yaml', '.npmrc'):
+            path = directory / name
+            if path.exists() or path.is_symlink(): raise ValueError(f'unsupported pnpm configuration: {path}')
+    lock = root / 'pnpm-lock.yaml'
+    if lock.exists():
+        with lock.open(encoding='utf-8') as stream:
+            for document in yaml.load_all(stream, Loader=UniqueLoader):
+                if not isinstance(document, dict): raise ValueError('unsupported pnpm configuration')
+                importers = document.get('importers', {})
+                if not isinstance(importers, dict) or document.get('configDependencies'):
+                    raise ValueError('unsupported pnpm configuration')
+                for importer in importers.values():
+                    if not isinstance(importer, dict) or importer.get('configDependencies'):
+                        raise ValueError('unsupported pnpm configuration')
+    env = {key: value for key, value in os.environ.items()
+           if not key.lower().startswith(('npm_config_', 'pnpm_')) and key not in ('NODE_OPTIONS', 'NODE_PATH')}
+    env.update(HOME=str(home), XDG_CONFIG_HOME=str(home), npm_config_userconfig='/dev/null', npm_config_globalconfig='/dev/null')
+    return env
+
+def pnpm_install():
+    store = os.environ.get('QUALITY_PNPM_STORE', '/pnpm-store')
+    if not store or not Path(store).is_absolute(): raise ValueError('invalid pnpm store path')
+    return ['pnpm', 'install', '--frozen-lockfile', '--ignore-scripts', '--store-dir', store]
+
+
+
+def package_identity(key):
+    if not isinstance(key, str): raise ValueError('invalid package identity')
+    match = re.fullmatch(r'((?:@[A-Za-z0-9._~-]+/)?[A-Za-z0-9._~-]+)@([0-9][A-Za-z0-9.+_-]*)', key)
+    if not match: raise ValueError('unsupported package identity')
+    return match.groups()
+
+def package_integrity(metadata):
+    if not isinstance(metadata, dict) or not isinstance(metadata.get('resolution'), dict): raise ValueError('invalid resolution')
+    resolution = metadata['resolution']
+    integrity = resolution.get('integrity')
+    if not isinstance(integrity, str) or not re.fullmatch(r'sha512-[A-Za-z0-9+/]{86}==', integrity): raise ValueError('unsupported integrity')
+    try: decoded = base64.b64decode(integrity[7:], validate=True)
+    except (binascii.Error, ValueError) as exc: raise ValueError('invalid integrity') from exc
+    if len(decoded) != 64 or base64.b64encode(decoded).decode() != integrity[7:]: raise ValueError('invalid integrity')
+    if set(resolution) - {'integrity', 'tarball'}: raise ValueError('unsupported resolution')
+    if 'tarball' in resolution and not registry_url(resolution['tarball']): raise ValueError('unsupported tarball')
+    return integrity
+
+def locked_packages(lock):
+    packages = lock.get('packages')
+    if not isinstance(packages, dict) or not packages: raise ValueError('no locked dependencies')
+    result = {}
+    for key, metadata in packages.items():
+        identity = package_identity(key)
+        result[identity] = package_integrity(metadata)
+    return result
+
 
 ALLOWED = {'MIT', 'Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', 'ISC', 'Zlib', 'Unicode-3.0',
            'BlueOak-1.0.0', '0BSD', 'Unlicense', 'CC-BY-4.0', 'MPL-2.0'}
-def run_logged(command, root, log):
-    with subprocess.Popen(command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
+def run_logged(command, root, log, env=None):
+    with subprocess.Popen(command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env) as process:
         while chunk := process.stdout.read1(65536):
             log.write(chunk)
             log.flush()
@@ -32,9 +123,9 @@ def run_logged(command, root, log):
     if status:
         raise subprocess.CalledProcessError(status, command)
 
-def run_named(name, command, root, log):
+def run_named(name, command, root, log, env=None):
     print(f'[typescript-quality] {name}', flush=True)
-    run_logged(command, root, log)
+    run_logged(command, root, log, env=env)
 
 
 def coverage_ok(covered, total):
@@ -194,10 +285,20 @@ def integration_ok(report):
         return all(any(needle in s['name'].lower() and any(a['status'] == 'passed' for a in s['assertionResults']) for s in suites) for needle in ('postgres', 'rabbitmq'))
     except (KeyError, TypeError, AttributeError): return False
 
-def security_ok(report, exceptions):
+def security_ok(report, exceptions, root):
     try:
-        if not isinstance(report['Results'], list): return False
-        for result in report['Results']:
+        results = report['Results']
+        if not isinstance(results, list) or not results: return False
+        lock = pnpm_lock(root / 'pnpm-lock.yaml')
+        manager = {package_identity(key) for key in lock.get('_manager_packages', ())}
+        inventories = {'pnpm-lock.yaml': set(locked_packages(lock)) - manager}
+        if manager: inventories['pnpm-manager-lock.yaml'] = manager
+        for target, expected in inventories.items():
+            matches = [result for result in results if result.get('Target') == target]
+            if len(matches) != 1 or not isinstance(matches[0].get('Packages'), list): return False
+            actual = {(item['Name'], item['Version']) for item in matches[0]['Packages']}
+            if not expected or actual != expected: return False
+        for result in results:
             vulns = result.get('Vulnerabilities', []) or []
             if not isinstance(vulns, list): return False
             for v in vulns:
@@ -205,7 +306,7 @@ def security_ok(report, exceptions):
                 if v['Severity'] not in ('UNKNOWN', 'LOW', 'MEDIUM', 'HIGH', 'CRITICAL'): return False
                 if v['Severity'] in ('HIGH', 'CRITICAL') and not excepted(v['PkgName'], v['VulnerabilityID'], exceptions): return False
         return True
-    except (KeyError, TypeError, AttributeError): return False
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, yaml.YAMLError): return False
 
 def load(path):
     with open(path, encoding='utf-8') as f: return json.load(f)
@@ -273,18 +374,15 @@ class RegistryRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 def open_optional_tarball(metadata, digest, name, version):
-    cache = os.environ.get('npm_config_cache')
+    cache = os.environ.get('QUALITY_ARTIFACT_CACHE')
     verified_path = None
     if cache:
-        key = digest.hex()
-        verified_path = Path(cache) / 'verified-optional/sha512' / key
-        npm_path = Path(cache) / '_cacache/content-v2/sha512' / key[:2] / key[2:4] / key[4:]
-        for path in (npm_path, verified_path):
-            if path.is_file(): return path.open('rb'), None
-    print(f'[typescript-quality] fetching optional package {json.dumps(name)}@{json.dumps(version)}', flush=True)
+        verified_path = Path(cache) / 'verified-optional/sha512' / digest.hex()
+        if verified_path.is_file(): return verified_path.open('rb'), None
+    print(f'[typescript-quality] fetching package {json.dumps(name)}@{json.dumps(version)}', flush=True)
     return urllib.request.build_opener(RegistryRedirect()).open(metadata['resolved'], timeout=20), verified_path
 
-def optional_manifest(metadata, name, version):
+def optional_manifest(metadata, name, version, license_files=None):
     if not re.fullmatch(r'(?:@[A-Za-z0-9._~-]+/)?[A-Za-z0-9._~-]+', name) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.+_-]*', version):
         raise ValueError('invalid optional package identity')
     url, integrity = metadata.get('resolved'), metadata.get('integrity')
@@ -305,12 +403,31 @@ def optional_manifest(metadata, name, version):
         if not hmac.compare_digest(digest.digest(), expected): raise ValueError('optional artifact integrity mismatch')
         archive.seek(0)
         manifest = None
+        root_name = None
+        license_data = {}
         expanded = 0
         with tarfile.open(fileobj=archive, mode='r|gz') as tar:
             for member in tar:
                 expanded += max(member.size, 0)
                 if expanded > 1024 * 1024 * 1024: raise ValueError('optional artifact expands too large')
-                if member.name not in ('package/package.json', './package/package.json'): continue
+                filename = member.name
+                while filename.startswith('./'): filename = filename[2:]
+                if filename in ('', '.') and member.isdir(): continue
+                if filename.endswith('/') and member.isdir(): filename = filename[:-1]
+                parts = filename.split('/')
+                if filename.startswith('/') or '\\' in filename or any(part in ('', '.', '..') for part in parts):
+                    raise ValueError('invalid artifact path')
+                if root_name is None: root_name = parts[0]
+                if parts[0] != root_name: raise ValueError('multiple artifact roots')
+                if len(parts) == 1:
+                    if not member.isdir(): raise ValueError('invalid artifact root')
+                    continue
+                if license_files is not None and len(parts) == 2 and parts[1] in ('LICENSE', 'LICENSE.txt', 'LICENSE.md'):
+                    if filename in license_data or not member.isfile() or member.size > 1024 * 1024: raise ValueError('invalid license file')
+                    extracted = tar.extractfile(member)
+                    if extracted is None: raise ValueError('invalid license file')
+                    license_data[filename] = extracted.read()
+                if len(parts) != 2 or parts[1] != 'package.json': continue
                 if manifest is not None or not member.isfile() or member.size > 1024 * 1024:
                     raise ValueError('invalid optional manifest')
                 extracted = tar.extractfile(member)
@@ -318,7 +435,14 @@ def optional_manifest(metadata, name, version):
                 manifest = json.load(extracted)
         if not isinstance(manifest, dict) or manifest.get('name') != name or manifest.get('version') != version:
             raise ValueError('invalid optional package identity')
-        if cache_path is not None and (metadata.get('license') is None or metadata['license'] == manifest.get('license')) and license_ok(manifest.get('license'), name, []):
+        if license_files is not None and not manifest.get('license') and license_data:
+            with tempfile.TemporaryDirectory() as directory:
+                for name_in_archive, content in license_data.items():
+                    (Path(directory) / Path(name_in_archive).name).write_bytes(content)
+                verified = verified_mit_license(Path(directory))
+                if verified:
+                    license_files.extend({'path': f"tarball:{root_name}/" + Path(item['path']).name, 'sha256': item['sha256']} for item in verified)
+        if cache_path is not None and (metadata.get('license') is None or metadata['license'] == manifest.get('license')) and (license_ok(manifest.get('license'), name, []) or (not manifest.get('license') and bool(license_files))):
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             temporary = None
             try:
@@ -332,54 +456,35 @@ def optional_manifest(metadata, name, version):
         return manifest
 
 def licenses(root, exceptions):
-    lock = load(root / 'package-lock.json')
+    lock = pnpm_lock(root / 'pnpm-lock.yaml')
     packages = lock['packages']
-    if lock.get('lockfileVersion') not in (2, 3) or not isinstance(packages, dict) or not packages: raise ValueError('invalid lockfile')
+    if not packages: raise ValueError('no dependencies')
     findings = []
-    for path, metadata in packages.items():
-        if not path: continue
-        if not isinstance(metadata, dict) or metadata.get('link'): raise ValueError('unsupported dependency')
-        parts = path.split('node_modules/')
-        if len(parts) < 2 or not parts[-1] or '..' in Path(path).parts: raise ValueError('invalid dependency path')
-        name = metadata.get('name', parts[-1])
-        version = metadata.get('version')
-        if not isinstance(name, str) or not name or not isinstance(version, str) or not version: raise ValueError('invalid dependency identity')
-        manifest_path = root / path / 'package.json'
-        locked_license = metadata.get('license')
+    print(f'[typescript-quality] verifying licenses: 0/{len(packages)}', flush=True)
+    for index, (key, metadata) in enumerate(packages.items(), 1):
+        name, version = package_identity(key)
+        license_files = None
         verification_error = None
-        if manifest_path.exists():
-            manifest_path = manifest_path.resolve(strict=True)
-            if not manifest_path.is_relative_to(root.resolve()): raise ValueError('dependency outside checkout')
-            manifest = load(manifest_path)
-            if manifest.get('name') != name or manifest.get('version') != version: raise ValueError('invalid dependency identity')
-            declared_license = manifest.get('license')
-            if locked_license is not None and locked_license != declared_license: raise ValueError('dependency license mismatch')
-            license = declared_license
-            license_source = 'installed-manifest'
-            license_files = None
-            if license is None or license == '':
-                license_files = verified_mit_license(manifest_path.parent)
-                if license_files:
-                    license = 'MIT'
-                    license_source = 'verified-license-file'
-        elif metadata.get('optional'):
-            license_files = None
-            try:
-                manifest = optional_manifest(metadata, name, version)
-                declared_license = manifest.get('license')
-                license = declared_license
-                license_source = 'integrity-verified-optional-tarball'
-                if locked_license is not None and locked_license != declared_license:
-                    verification_error = 'dependency-license-mismatch'
-            except (OSError, ValueError, TypeError, KeyError, tarfile.TarError, EOFError, http.client.HTTPException, zlib.error):
-                declared_license = None
-                license = locked_license
-                license_source = 'unverified-optional-lock-metadata'
-                verification_error = 'optional-artifact-verification-failed'
-        else:
-            raise ValueError('missing installed dependency')
+        declared_license = None
+        license = None
+        license_source = 'unverified-optional-lock-metadata'
+        try:
+            integrity = package_integrity(metadata)
+            tarball = metadata['resolution'].get('tarball')
+            if tarball is None:
+                tarball = f"https://registry.npmjs.org/{name}/-/{name.split('/')[-1]}-{version}.tgz"
+            license_files = []
+            manifest = optional_manifest({'resolved': tarball, 'integrity': integrity}, name, version, license_files)
+            declared_license = license = manifest.get('license')
+            license_source = 'integrity-verified-tarball'
+            if not license and license_files:
+                license, license_source = 'MIT', 'verified-license-file'
+            if not license_files: license_files = None
+        except (OSError, ValueError, TypeError, KeyError, tarfile.TarError, EOFError, http.client.HTTPException, zlib.error):
+            verification_error = 'optional-artifact-verification-failed'
         findings.append({'package': name, 'version': version, 'license': license, 'declared_license': declared_license, 'license_source': license_source, 'license_files': license_files, 'verification_error': verification_error, 'allowed': verification_error is None and license_ok(license, name, exceptions)})
-    if not findings: raise ValueError('no dependencies')
+        if index % 25 == 0 or index == len(packages):
+            print(f'[typescript-quality] verifying licenses: {index}/{len(packages)}', flush=True)
     return findings
 
 def main():
@@ -394,7 +499,7 @@ def main():
         (root / 'target/quality/licenses.json').write_text(json.dumps(findings, indent=2) + '\n')
         if not all(f['allowed'] for f in findings): raise ValueError('license policy')
     elif mode == 'security':
-        if not security_ok(load(root / 'target/trivy-fs.json'), exceptions): raise ValueError('vulnerability policy or invalid report')
+        if not security_ok(load(root / 'target/trivy-fs.json'), exceptions, root): raise ValueError('vulnerability policy or invalid report')
     elif mode == 'tests':
         results = load(root / 'target/quality/vitest-results.json')
         if not (type(results.get('numTotalTests')) is int and results['numTotalTests'] > 0 and results.get('numPassedTests') == results['numTotalTests'] and integration_ok(results)): raise ValueError('invalid test or integration evidence')
