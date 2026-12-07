@@ -68,8 +68,9 @@ jobs:
           for test in tests/*.sh; do
             bash "$test"
           done
-          python3 tests/typescript-policy.py
-          python3 tests/typescript-central-unit.py
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "$PWD:/work" -w /work "$(<scripts/typescript-quality-tools-image)" \
+            sh -ec 'python3 tests/typescript-policy.py && python3 tests/typescript-central-unit.py'
   buildkit-smoke:
     name: buildkit-smoke
     runs-on: ubuntu-latest

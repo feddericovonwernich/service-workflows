@@ -52,9 +52,11 @@ sock.bind(sys.argv[1])
 sock.close()
 PY
 export PATH="$tmp/bin:$PATH" DOCKER_HOST="unix://$tmp/docker.sock" XDG_CACHE_HOME="$tmp/cache"
-export QUALITY_SOURCE_REVISION="$(git -C "$tmp/template fixture" rev-parse HEAD)" DOCKER_ARGS="$tmp/docker-args"
+QUALITY_SOURCE_REVISION="$(git -C "$tmp/template fixture" rev-parse HEAD)"
+export QUALITY_SOURCE_REVISION DOCKER_ARGS="$tmp/docker-args"
 export IDENTITY_PATH="$tmp/identity-path" IDENTITY_CAPTURE="$tmp/identity-capture" BASE_PATH="$tmp/base-path" BASE_CAPTURE="$tmp/base-capture"
-export TEST_IMAGE="ghcr.io/example/quality-tools@sha256:$(printf 'a%.0s' {1..64})"
+TEST_IMAGE="ghcr.io/example/quality-tools@sha256:$(printf 'a%.0s' {1..64})"
+export TEST_IMAGE
 if "$root/scripts/run-typescript-quality" --generate "$tmp/template fixture" "$tmp/missing-pin" example-owner >/dev/null 2>&1; then
   echo 'missing image pin accepted' >&2; exit 1
 fi
