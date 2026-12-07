@@ -24,19 +24,25 @@ The releases below are pinned by this policy. Regular quality-gate tools are ins
 | ShellCheck | [0.11.0](https://github.com/koalaman/shellcheck/releases/tag/v0.11.0) | `shellcheck --external-sources --shell=bash scripts/quality-gate scripts/mutation-gate scripts/image-tags tests/quality-gate.sh tests/mutation-gate.sh tests/image-tags.sh`; any shell lint failure fails central CI. |
 | zizmor | [1.33.1](https://github.com/zizmorcore/zizmor/releases/tag/v1.33.1) | `zizmor --pedantic .github/workflows`; any workflow security finding fails central CI. |
 
-Trivy's unfiltered JSON reports are required evidence for all dependency and image vulnerability severities. The pinned jq predicate is the sole severity gate: it fails only when either report contains HIGH or CRITICAL vulnerabilities; UNKNOWN, LOW, and MEDIUM findings remain reported and do not fail the gate.
+Trivy's unfiltered JSON reports are required evidence for all dependency and image vulnerability severities. The Rust gate's pinned jq predicate fails only when either report contains HIGH or CRITICAL vulnerabilities; UNKNOWN, LOW, and MEDIUM findings remain reported and do not fail the gate.
+
+The TypeScript filesystem scan includes development dependencies and retains the complete report. Its public vulnerability database is cached separately from pnpm dependencies; scan results remain ephemeral and a lock serializes database updates. The TypeScript gate applies the same HIGH/CRITICAL threshold with valid, unexpired package-and-advisory exceptions.
 
 The baseline Rust commands are `cargo +1.100.0 fmt --all -- --check`, `cargo +1.100.0 check --locked`, `cargo +1.100.0 build --locked --release`, `cargo +1.100.0 clippy --all-targets --locked -- -D warnings`, and `cargo +1.100.0 test --locked`.
 
 ## Service check-report contract
 
-Each service-specific command is required. `quality-integration` validates that the successful central `cargo test --locked` output includes non-empty passing Testcontainers targets without rerunning tests; `quality-contracts` runs the service's schema-compatibility tools; `quality-architecture` runs the service's architecture analyzer.
+For Rust, each service-specific command is required. `quality-integration` validates that the successful central `cargo test --locked` output includes non-empty passing Testcontainers targets without rerunning tests; `quality-contracts` runs the service's schema-compatibility tools; `quality-architecture` runs the service's architecture analyzer.
 
 - `scripts/quality-integration` writes `target/quality/integration.json`.
 - `scripts/quality-contracts` writes `target/quality/contracts.json`.
 - `scripts/quality-architecture` writes `target/quality/architecture.json`.
 
 Each JSON report must be an object with `status: "passed"`, a non-empty `summary`, and a non-empty `artifacts` array of relative paths. Every listed artifact must be a non-empty file inside the service checkout and cannot be the JSON report itself. A status-only report is invalid.
+
+For TypeScript, the central gate generates Protobuf and invokes pinned Prettier, ESLint, TypeScript and Vitest binaries directly, verifies the actual test results, runs dependency-cruiser with centrally owned rules and a negative fixture, and invokes Buf and oasdiff itself. Manual mutation invokes pinned Stryker directly. The service supplies its application and protocol sources; the central gate does not rely on package check scripts or pre-scripts.
+
+TypeScript contract compatibility uses the trusted pull-request base commit, the previous commit for push or dispatch, and committed HEAD for local hooks. The gate builds an isolated base checkout from its lockfile to generate the old OpenAPI document and compares the base Protobuf source; changing fixtures in the proposed revision does not change that baseline. An unavailable or partially initialized base fails closed; a demonstrably empty base is reported as initial. This requires the trusted base to remain buildable and its locked packages available. Passing tests in PostgreSQL- or RabbitMQ-named suites is reported as such, not as independent proof of integration behavior.
 
 ## GitHub Action pins
 
@@ -74,6 +80,8 @@ Compiler artifacts can contain service code and build-time values. Anyone able t
 - Dependency advisory and image scans; HIGH/CRITICAL findings fail, lower severities are reported.
 - SBOM and machine-readable evidence keyed by source revision and, for images, image digest.
 
+The TypeScript manual mutation gate independently inventories mutations for every production source, rejects omitted or ignored mutants, and counts duplicate-equivalent mutants separately. Its threshold remains at least 80%.
+
 ## Exception evidence
 
 An exception is one JSON object in the service repository's `.quality-exceptions.json` array. Every record must contain non-empty `package_or_component`, `license_or_advisory_id`, `reason`, `approving_owner`, `compensating_controls`, and `expiry` fields; `expiry` is an ISO 8601 `YYYY-MM-DD` date. Use `not applicable` for `compensating_controls` only when no relevant control exists. The central PR workflow requires an APPROVED review of the current PR head by the repository owner whenever `.quality-exceptions.json` changes, and each record's `approving_owner` must match that reviewer. Ordinary code PRs require no human approval. The local pre-commit validates schema and expiry but cannot verify GitHub review state. Exceptions remain alongside findings rather than silently suppressing them.
@@ -81,6 +89,10 @@ An exception is one JSON object in the service repository's `.quality-exceptions
 ## License policy
 
 Allow MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, and Unicode-3.0. Allow CDLA-Permissive-2.0 only for `webpki-root-certs`; retain its license text when distributing the data. An explicitly unpublished root service package may omit its own license; every dependency and other workspace package remains subject to the policy. Block unknown and strong-copyleft licenses unless an explicit exception defined above is approved and unexpired.
+
+The TypeScript gate additionally allows BlueOak-1.0.0, 0BSD, Unlicense, CC-BY-4.0, and MPL-2.0; the Rust allowlist above is unchanged. Distribution must retain applicable license and attribution notices and meet each license's obligations, including MPL-2.0 source-disclosure requirements when applicable. When installed package manifest and lock metadata omit a license, the gate recognizes MIT only from an actual license file whose complete MIT text matches; the report preserves the missing declaration, file path, and digest. For uninstalled platform-optional packages, the gate verifies the package tarball against lockfile SHA-512 integrity and evaluates its manifest; unavailable, unsupported, or mismatched artifacts fail closed and remain in the report.
+
+Integrity-checked optional package tarballs are retained separately from the pnpm store by SHA-512 digest and checked again on every read. Each tarball is capped at 128 MiB; 41 uncached optional artifacts could therefore occupy up to 5.125 GiB. Cache contents are public package artifacts, not credentials or scan results.
 
 ## Required central status checks
 
@@ -93,6 +105,7 @@ Configure the external GitHub `main` ruleset to require exactly these stable che
 ## Workflow permissions and publication
 
 - Pull-request quality uses `contents: read` and `pull-requests: read` to verify exception approvals; it never has package-write permission. Service `main` must require PRs and the central quality check, with direct/force pushes disabled; no human approval is required for ordinary code changes.
+- Publisher callers grant `contents: read`, `pull-requests: read`, and `packages: write`: both nested quality workflows request the read-only PR permission even though publication is limited to push and dispatch events. Only the final publisher job uses package-write access. Verify nested permissions with a real GitHub run before relying on publication.
 - Only the final image publication job receives `packages: write`.
 - Main image tags: `main`, `sha-<full-sha>`.
 - Selected-branch dispatch tags: `branch-<slug>-<full-sha>`, `sha-<full-sha>`; never publish `main` from a branch dispatch.

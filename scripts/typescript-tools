@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+central = Path(__file__).resolve().parent.parent
+loader = importlib.machinery.SourceFileLoader('policy', str(central / 'scripts/typescript-policy'))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+policy = importlib.util.module_from_spec(spec)
+loader.exec_module(policy)
+
+VERSIONS = {
+    'prettier': '3.10.2', 'eslint': '10.16.0', '@eslint/js': '10.0.1',
+    'typescript-eslint': '8.74.0', 'typescript': '5.9.3', 'vitest': '5.1.2',
+    '@vitest/coverage-v8': '5.1.2', '@bufbuild/protoc-gen-es': '2.11.0',
+    '@stryker-mutator/core': '10.1.1', '@stryker-mutator/vitest-runner': '10.1.1',
+}
+
+
+def require_tools(root, *names):
+    declared = policy.load(root / 'package.json').get('devDependencies', {})
+    for name in names:
+        installed = policy.load(root / 'node_modules' / name / 'package.json')
+        if installed.get('name') != name or installed.get('version') != VERSIONS[name] or declared.get(name) != VERSIONS[name]:
+            raise ValueError(f'incorrect pinned tool: {name}')
+
+
+def generate(root):
+    require_tools(root, '@bufbuild/protoc-gen-es')
+    if subprocess.check_output(['buf', '--version'], cwd=root, text=True).strip() != '1.76.0':
+        raise ValueError('incorrect pinned tool: buf')
+    for path in (root / 'src', root / 'src/contracts', root / 'src/contracts/generated'):
+        if path.is_symlink(): raise ValueError('generated output path contains a symlink')
+    template = {'version': 'v2', 'clean': True, 'plugins': [{'local': str(root / 'node_modules/@bufbuild/protoc-gen-es/bin/protoc-gen-es'), 'out': 'src/contracts/generated', 'opt': 'target=ts'}]}
+    subprocess.run(['buf', 'generate', '--template', json.dumps(template)], cwd=root, check=True)
+
+
+def verify_typescript_inputs(root, tsc):
+    result = subprocess.run([str(tsc), '-p', 'tsconfig.json', '--noEmit', '--allowJs', 'true', '--checkJs', 'true', '--listFilesOnly'], cwd=root,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+    files = {Path(line).resolve() for line in result.stdout.splitlines() if line.strip()}
+    if not policy.production_sources(root) <= files:
+        raise ValueError('TypeScript configuration omits production source')
+
+
+def main():
+    if len(sys.argv) != 3: raise ValueError('usage: typescript-tools <command> <service>')
+    mode = sys.argv[1]
+    root = Path(sys.argv[2]).resolve(strict=True)
+    binary = root / 'node_modules/.bin'
+    if mode == 'generate':
+        generate(root)
+        return
+    if mode == 'format':
+        require_tools(root, 'prettier')
+        command = [str(binary / 'prettier'), '--check', '.']
+    elif mode == 'lint':
+        require_tools(root, 'eslint', '@eslint/js', 'typescript-eslint')
+        command = [str(binary / 'eslint'), '.', '--max-warnings', '0']
+    elif mode in ('typecheck', 'build'):
+        require_tools(root, 'typescript')
+        tsc = binary / 'tsc'
+        verify_typescript_inputs(root, tsc)
+        command = [str(tsc), '-p', 'tsconfig.json', '--noCheck', 'false', '--allowJs', 'true', '--checkJs', 'true']
+        command += ['--noEmit'] if mode == 'typecheck' else ['--noEmit', 'false', '--emitDeclarationOnly', 'false', '--noEmitOnError', 'true']
+    elif mode == 'tests':
+        require_tools(root, 'vitest', '@vitest/coverage-v8')
+        command = [str(binary / 'vitest'), 'run', '--coverage']
+    elif mode == 'mutation':
+        require_tools(root, '@stryker-mutator/core', '@stryker-mutator/vitest-runner', 'vitest')
+        command = [str(binary / 'stryker'), 'run']
+    else:
+        raise ValueError('unknown analyzer command')
+    os.chdir(root)
+    os.execv(command[0], command)
+
+
+if __name__ == '__main__':
+    try: main()
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        print(f'central TypeScript analyzer failed: {exc}', file=sys.stderr)
+        sys.exit(1)

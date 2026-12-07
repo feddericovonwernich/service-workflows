@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -euo pipefail
+: "${TRIVY_DB_LOCK:?TRIVY_DB_LOCK is required}"
+work=$(mktemp -d "${TMPDIR:-/tmp}/typescript-trivy.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+config="$work/config.yaml"
+printf '{}\n' > "$config"
+unset_vars=()
+while IFS='=' read -r name _; do
+  [[ $name != TRIVY_* || $name == TRIVY_CACHE_DIR || $name == TRIVY_DB_LOCK ]] || unset_vars+=("-u" "$name")
+done < <(env)
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+python3 - "$script_dir" "$work" <<'PY'
+import importlib.machinery, pathlib, sys, yaml
+policy = importlib.machinery.SourceFileLoader('policy', sys.argv[1] + '/typescript-policy').load_module()
+path = pathlib.Path('pnpm-lock.yaml')
+policy.pnpm_lock(path)
+with path.open(encoding='utf-8') as source:
+    documents = list(yaml.load_all(source, Loader=policy.UniqueLoader))
+if len(documents) == 2 and documents[0]['packages']:
+    manager = documents[0]
+    manager['importers'] = {'.': {'dependencies': {'pnpm': {'specifier': '12.27.0', 'version': '12.27.0'}}}}
+    directory = pathlib.Path(sys.argv[2]) / 'manager'
+    directory.mkdir()
+    (directory / 'pnpm-lock.yaml').write_text(yaml.safe_dump(manager))
+PY
+scan() {
+  env "${unset_vars[@]}" flock --exclusive "$TRIVY_DB_LOCK" trivy --config "$config" fs --ignorefile /dev/null \
+    --scanners vuln --include-dev-deps --list-all-pkgs --cache-backend memory --format json "$@"
+}
+scan --output target/trivy-fs.json .
+if [[ -d "$work/manager" ]]; then
+  (cd "$work/manager" && scan --output "$work/manager.json" .)
+  python3 - "$work/manager.json" <<'PY'
+import json, sys
+from pathlib import Path
+report_path = Path('target/trivy-fs.json')
+report = json.loads(report_path.read_text())
+manager = json.loads(Path(sys.argv[1]).read_text())
+for result in manager.get('Results', []):
+    if result.get('Target') == 'pnpm-lock.yaml':
+        result['Target'] = 'pnpm-manager-lock.yaml'
+report.setdefault('Results', []).extend(manager.get('Results', []))
+report_path.write_text(json.dumps(report) + '\n')
+PY
+fi

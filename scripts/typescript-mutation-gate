@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+central = Path(__file__).resolve().parent.parent
+loader = importlib.machinery.SourceFileLoader('policy', str(central / 'scripts/typescript-policy'))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+policy = importlib.util.module_from_spec(spec)
+loader.exec_module(policy)
+root, output = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
+evidence = {'schema_version': 1, 'success': False, 'source': {'revision': None, 'revision_scope': 'base', 'tested_tree': 'unverified-working-tree', 'lockfile_sha256': None, 'toolchain': None}}
+
+def save():
+    output.parent.mkdir(parents=True, exist_ok=True)
+    tmp = output.with_name(output.name + '.tmp')
+    tmp.write_text(json.dumps(evidence, indent=2) + '\n')
+    tmp.replace(output)
+
+sandbox = tempfile.TemporaryDirectory(prefix='pnpm-config-')
+
+try:
+    pnpm_env = policy.pnpm_environment(root, Path(sandbox.name))
+    revision = os.environ.get('QUALITY_SOURCE_REVISION') or subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'], text=True).strip()
+    if not re.fullmatch(r'[0-9a-f]{40,64}', revision): raise ValueError('invalid source revision')
+    evidence['source'] = {'revision': revision, 'revision_scope': 'base', 'tested_tree': 'unverified-working-tree', 'lockfile_sha256': hashlib.sha256((root / 'pnpm-lock.yaml').read_bytes()).hexdigest(), 'toolchain': 'node v26.13.0 / pnpm 12.27.0'}
+    for cmd, expected in ((['node', '--version'], 'v26.13.0'), (['pnpm', '--version'], '12.27.0')):
+        if subprocess.check_output(cmd, cwd=root, env=pnpm_env if cmd[0] == 'pnpm' else None, text=True).strip() != expected: raise ValueError('incorrect tool version')
+    policy.exceptions_for(root)
+    quality = root / 'target/quality'
+    quality.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(root / 'reports/mutation', ignore_errors=True)
+    with (quality / 'mutation.log').open('wb') as log:
+        for name, cmd in (
+            ('install', policy.pnpm_install()),
+            ('generate', [str(central / 'scripts/typescript-tools'), 'generate', str(root)]),
+            ('mutation', [str(central / 'scripts/typescript-tools'), 'mutation', str(root)]),
+        ):
+            policy.run_named(name, cmd, root, log, env=pnpm_env if cmd[0] == 'pnpm' else None)
+    report = policy.load(root / 'reports/mutation/mutation.json')
+    nonmutable = []
+    if not policy.mutation_ok(report, root, nonmutable): raise ValueError('invalid mutation evidence or threshold')
+    statuses = [m['status'] for f in report['files'].values() for m in f['mutants']]
+    evidence.update(success=True, mutation={'report': 'reports/mutation/mutation.json', 'detected': sum(s in ('Killed', 'Timeout') for s in statuses), 'total': sum(s != 'Ignored' for s in statuses), 'non_mutable_sources': nonmutable})
+    save()
+    subprocess.run(['check-jsonschema', '--schemafile', str(central / 'schemas/typescript-mutation-evidence.schema.json'), str(output)], check=True)
+except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+    evidence.update(success=False, failure=str(exc) or type(exc).__name__)
+    save()
+    print(f'TypeScript mutation gate failed: {exc}', file=sys.stderr)
+    sys.exit(1)
+finally:
+    sandbox.cleanup()

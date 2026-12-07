@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+central = Path(__file__).resolve().parent.parent
+loader = importlib.machinery.SourceFileLoader('policy', str(central / 'scripts/typescript-policy'))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+policy = importlib.util.module_from_spec(spec)
+loader.exec_module(policy)
+
+
+def write_report(root, name, summary, artifacts):
+    (root / 'target/quality' / f'{name}.json').write_text(json.dumps({'status': 'passed', 'summary': summary, 'artifacts': artifacts}) + '\n')
+
+
+def integration(root):
+    report = policy.load(root / 'target/quality/vitest-results.json')
+    if not (report.get('success') is True and type(report.get('numTotalTests')) is int and report['numTotalTests'] > 0 and
+            report.get('numPassedTests') == report['numTotalTests'] and policy.integration_ok(report)):
+        raise ValueError('missing passing PostgreSQL or RabbitMQ tests')
+    suites = report['testResults']
+    found = {Path(s['name']).resolve() for s in suites if any(a['status'] == 'passed' for a in s['assertionResults'])}
+    expected = {p.resolve() for p in (root / 'test').rglob('*') if p.is_file() and 'fixtures' not in p.relative_to(root / 'test').parts and re.search(r'\.(test|spec)\.[cm]?[jt]sx?$', p.name)}
+    if not expected or not expected <= found: raise ValueError('missing test files in Vitest results')
+    write_report(root, 'integration', 'Vitest reported passing tests in PostgreSQL- and RabbitMQ-named suites', ['target/quality/vitest-results.json'])
+
+
+def command(args, cwd, output):
+    result = subprocess.run(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    output.write_text(result.stdout)
+    if result.stderr: print(result.stderr, file=sys.stderr, end='')
+    return result.returncode
+
+
+def analyzer(root, cwd, output):
+    binary = root / 'node_modules/.bin/depcruise'
+    config = central / 'scripts/typescript-architecture.cjs'
+    status = command([str(binary), '--config', str(config), '--output-type', 'json', 'src'], cwd, output)
+    if status not in (0, 1): raise ValueError('dependency analyzer failed')
+    data = policy.load(output)
+    summary = data['summary']
+    if (not isinstance(summary, dict) or type(summary.get('error')) is not int or
+        not isinstance(summary.get('violations'), list) or type(summary.get('totalCruised')) is not int or
+        summary['totalCruised'] < 1 or not isinstance(data.get('modules'), list) or not data['modules']):
+        raise ValueError('invalid dependency analyzer output')
+    return status, data
+
+
+def architecture(root):
+    package = policy.load(root / 'node_modules/dependency-cruiser/package.json')
+    declared = policy.load(root / 'package.json').get('devDependencies', {}).get('dependency-cruiser')
+    if package.get('name') != 'dependency-cruiser' or package.get('version') != '17.4.3' or declared != '17.4.3':
+        raise ValueError('incorrect dependency-cruiser version')
+    target = root / 'target/quality'
+    status, project = analyzer(root, root, target / 'architecture-results.json')
+    if status or project['summary']['error'] != 0: raise ValueError('forbidden architecture dependency')
+    for module in project['modules']:
+        source = module.get('source', '')
+        if not source.startswith(('src/domain/', 'src/application/')): continue
+        for dependency in module.get('dependencies', []):
+            resolved = dependency.get('resolved', '')
+            if not resolved.startswith('node_modules/'): continue
+            for directory in (root / resolved).resolve(strict=True).parents:
+                if directory.name == 'node_modules' or directory.parent == directory: break
+                manifest = directory / 'package.json'
+                if not manifest.is_file(): continue
+                name = policy.load(manifest).get('name')
+                if not isinstance(name, str) or not name: continue
+                if name in ('fastify', 'pg', 'amqplib') or name.startswith('@opentelemetry/'):
+                    raise ValueError('forbidden architecture dependency')
+                break
+    modules = {(root / entry['source']).resolve() for entry in project['modules'] if isinstance(entry, dict) and isinstance(entry.get('source'), str)}
+    if not policy.production_sources(root) <= modules: raise ValueError('architecture analyzer omitted production source')
+    fixture = central / 'tests/fixtures/typescript-architecture'
+    status, negative = analyzer(root, fixture, target / 'architecture-fixture.json')
+    if negative['summary']['error'] < 1 or not any(v.get('rule', {}).get('name') == 'domain-independent' for v in negative['summary']['violations']):
+        raise ValueError('architecture analyzer failed negative fixture')
+    write_report(root, 'architecture', 'Production dependency boundaries and negative fixture verified', ['target/quality/architecture-results.json', 'target/quality/architecture-fixture.json'])
+
+
+def baseline_command(target, base, name, command_args, timeout=300, env=None):
+    with (target / f'baseline-{name}.log').open('wb') as log:
+        policy.run_named(f'baseline-{name}', ['timeout', f'{timeout}s', *command_args], base, log, env=env)
+
+
+def baseline(root, target):
+    directory = os.environ.get('QUALITY_BASE_DIRECTORY')
+    revision = os.environ.get('QUALITY_BASE_REVISION')
+    if not directory or not revision or (revision != 'none' and not re.fullmatch(r'[0-9a-f]{40,64}', revision)):
+        raise ValueError('trusted baseline unavailable')
+    base = Path(directory).resolve(strict=True)
+    if not base.is_dir(): raise ValueError('trusted baseline unavailable')
+    source = base / 'src'
+    proto = base / 'proto'
+    for tree in (source, proto):
+        if tree.exists() and not tree.is_dir(): raise ValueError('trusted baseline is incomplete')
+        if tree.is_symlink(): raise ValueError('trusted baseline contains a symlink')
+        if tree.exists() and any(path.is_symlink() for path in tree.rglob('*')):
+            raise ValueError('trusted baseline contains a symlink')
+    implementation = source.is_dir() and any(p.is_file() and p.suffix in ('.ts', '.tsx', '.mts', '.cts', '.js', '.mjs', '.cjs', '.jsx') and not re.search(r'\.d\.[cm]?ts$', p.name) for p in source.rglob('*'))
+    contract = proto.is_dir() and any(proto.rglob('*.proto'))
+    if not implementation and not contract:
+        return {'status': 'initial', 'revision': None if revision == 'none' else revision}, None
+    if revision == 'none' or not implementation or not contract or not (source / 'app.ts').is_file():
+        raise ValueError('trusted baseline is incomplete')
+    for name in ('package.json', 'pnpm-lock.yaml', 'tsconfig.json', 'buf.yaml'):
+        if not (base / name).is_file(): raise ValueError('trusted baseline is incomplete')
+    with tempfile.TemporaryDirectory(prefix='pnpm-config-') as home:
+        pnpm_env = policy.pnpm_environment(base, Path(home))
+        policy.locked_packages(policy.pnpm_lock(base / 'pnpm-lock.yaml'))
+        if subprocess.check_output(['pnpm', '--version'], cwd=base, env=pnpm_env, text=True).strip() != '12.27.0':
+            raise ValueError('incorrect pnpm version')
+        baseline_command(target, base, 'install', policy.pnpm_install(), env=pnpm_env)
+    declared = policy.load(base / 'package.json').get('devDependencies', {})
+    for name in ('typescript', '@bufbuild/protoc-gen-es'):
+        expected = declared.get(name)
+        installed = policy.load(base / 'node_modules' / name / 'package.json')
+        if not isinstance(expected, str) or not re.fullmatch(r'\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?', expected) or installed.get('name') != name or installed.get('version') != expected:
+            raise ValueError('trusted baseline has unpinned tools')
+    for path in (source / 'contracts', source / 'contracts/generated'):
+        if path.is_symlink(): raise ValueError('trusted baseline contains a symlink')
+    template = json.dumps({'version': 'v2', 'clean': True, 'plugins': [{'local': str(base / 'node_modules/@bufbuild/protoc-gen-es/bin/protoc-gen-es'), 'out': 'src/contracts/generated', 'opt': 'target=ts'}]})
+    baseline_command(target, base, 'generate', ['buf', 'generate', '--template', template])
+    baseline_command(target, base, 'build', [str(base / 'node_modules/.bin/tsc'), '-p', 'tsconfig.json', '--noEmit', 'false', '--emitDeclarationOnly', 'false', '--noEmitOnError', 'true'])
+    baseline_command(target, base, 'openapi', ['node', str(central / 'scripts/typescript-openapi.mjs')], timeout=60)
+    previous = base / 'target/quality/openapi.json'
+    data = policy.load(previous)
+    if not isinstance(data.get('paths'), dict) or not data['paths']: raise ValueError('invalid trusted OpenAPI baseline')
+    shutil.copyfile(previous, target / 'baseline-openapi.json')
+    return {'status': 'compared', 'revision': revision}, proto
+
+
+def contracts(root):
+    target = root / 'target/quality'
+    proto = root / 'proto'
+    if not proto.is_dir() or not any(proto.rglob('*.proto')): raise ValueError('missing protobuf contracts')
+    if subprocess.check_output(['buf', '--version'], text=True).strip() != '1.76.0': raise ValueError('incorrect buf version')
+    if '1.41.0' not in subprocess.check_output(['oasdiff', '--version'], text=True): raise ValueError('incorrect oasdiff version')
+    config = json.dumps({'version': 'v2', 'modules': [{'path': 'proto'}], 'lint': {'use': ['STANDARD']}, 'breaking': {'use': ['WIRE_JSON']}})
+    base_info, previous_proto = baseline(root, target)
+    (target / 'contract-baseline.json').write_text(json.dumps(base_info) + '\n')
+    if command(['buf', 'lint', '--config', config], root, target / 'buf-lint.log'): raise ValueError('protobuf lint failed')
+    if previous_proto is not None and command(['buf', 'breaking', 'proto', '--against', str(previous_proto), '--config', config, '--error-format', 'json'], root, target / 'buf-breaking.json'): raise ValueError('protobuf breaking change')
+    if command(['node', str(central / 'scripts/typescript-openapi.mjs')], root, target / 'openapi-generate.log'): raise ValueError('OpenAPI generation failed')
+    openapi = policy.load(target / 'openapi.json')
+    if not isinstance(openapi.get('paths'), dict) or not openapi['paths']: raise ValueError('invalid generated OpenAPI')
+    if previous_proto is not None and command(['oasdiff', 'breaking', '-o', 'ERR', '--', 'target/quality/baseline-openapi.json', 'target/quality/openapi.json'], root, target / 'oasdiff.log'): raise ValueError('OpenAPI breaking change')
+    artifacts = ['target/quality/openapi.json', 'target/quality/contract-baseline.json']
+    if previous_proto is not None: artifacts.append('target/quality/baseline-openapi.json')
+    report = {'status': 'passed', 'summary': 'Protobuf and OpenAPI compatibility verified' if previous_proto is not None else 'Initial Protobuf and OpenAPI contracts validated', 'artifacts': artifacts, 'baseline': base_info}
+    (target / 'contracts.json').write_text(json.dumps(report) + '\n')
+
+
+def main():
+    if len(sys.argv) != 3: raise ValueError('usage: typescript-checks <integration|architecture|contracts> <service>')
+    root = Path(sys.argv[2]).resolve(strict=True)
+    (root / 'target/quality').mkdir(parents=True, exist_ok=True)
+    checks = {'integration': integration, 'architecture': architecture, 'contracts': contracts}
+    if sys.argv[1] not in checks: raise ValueError('unknown check')
+    checks[sys.argv[1]](root)
+    print(f'{sys.argv[1]} passed')
+
+
+if __name__ == '__main__':
+    try: main()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
+        print(f'central TypeScript check failed: {exc}', file=sys.stderr)
+        sys.exit(1)

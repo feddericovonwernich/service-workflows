@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "success", "source", "checks", "security"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "success": {"type": "boolean"},
+    "failure": {"type": "string", "minLength": 1},
+    "source": {
+      "type": "object", "additionalProperties": false,
+      "required": ["revision", "lockfile_sha256", "toolchain"],
+      "properties": {
+        "revision": {"type": ["string", "null"], "pattern": "^[0-9a-f]{40,64}$"},
+        "revision_scope": {"const": "base"},
+        "tested_tree": {"const": "unverified-working-tree"},
+        "lockfile_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+        "toolchain": {"type": ["string", "null"]}
+      }
+    },
+    "checks": {"type": "object"},
+    "security": {"type": "object"},
+    "contract_baseline": {
+      "type": "object", "additionalProperties": false, "required": ["status", "revision"],
+      "properties": {
+        "status": {"enum": ["initial", "compared"]},
+        "revision": {"type": ["string", "null"], "pattern": "^[0-9a-f]{40,64}$"}
+      },
+      "allOf": [{"if": {"properties": {"status": {"const": "compared"}}}, "then": {"properties": {"revision": {"type": "string"}}}}]
+    },
+    "image": {
+      "type": "object", "additionalProperties": false,
+      "required": ["digest", "sbom_reference"],
+      "properties": {
+        "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        "sbom_reference": {"type": "string", "minLength": 1}
+      }
+    }
+  },
+  "allOf": [
+    {"if": {"properties": {"success": {"const": false}}}, "then": {"required": ["failure"]}},
+    {"if": {"properties": {"success": {"const": true}}}, "then": {"required": ["contract_baseline"], "properties": {
+      "source": {"required": ["revision_scope", "tested_tree"], "properties": {"revision": {"type": ["string", "null"]}, "lockfile_sha256": {"type": "string"}, "toolchain": {"const": "node v26.13.0 / pnpm 12.27.0"}}},
+      "checks": {"required": ["generate", "format", "lint", "typecheck", "build", "tests", "integration", "architecture", "contracts", "coverage", "licenses"], "additionalProperties": false, "properties": {
+        "generate": {"$ref": "#/$defs/check"}, "format": {"$ref": "#/$defs/check"}, "lint": {"$ref": "#/$defs/check"}, "typecheck": {"$ref": "#/$defs/check"}, "build": {"$ref": "#/$defs/check"}, "tests": {"$ref": "#/$defs/check"}, "integration": {"$ref": "#/$defs/check"}, "architecture": {"$ref": "#/$defs/check"}, "contracts": {"$ref": "#/$defs/check"}, "licenses": {"$ref": "#/$defs/check"},
+        "coverage": {"allOf": [{"$ref": "#/$defs/check"}, {"required": ["covered", "total"], "properties": {"covered": {"type": "integer", "minimum": 0}, "total": {"type": "integer", "minimum": 1}}}]}
+      }},
+      "security": {"required": ["filesystem"], "additionalProperties": false, "properties": {"filesystem": {"type": "object", "required": ["status", "report", "findings"], "properties": {"status": {"const": "passed"}, "report": {"type": "string", "minLength": 1}, "findings": {"type": "object"}}}}}
+    }}},
+    {"if": {"properties": {"success": {"const": true}, "source": {"properties": {"revision": {"type": "null"}}}}}, "then": {"properties": {"contract_baseline": {"properties": {"status": {"const": "initial"}, "revision": {"type": "null"}}}}}}
+  ],
+  "$defs": {"check": {"type": "object", "required": ["status", "report"], "properties": {"status": {"const": "passed"}, "report": {"type": "string", "minLength": 1}}}}
+}
