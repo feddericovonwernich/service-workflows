@@ -153,6 +153,7 @@ jobs:
   publish:
     name: Publish verified image
     needs: build
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
