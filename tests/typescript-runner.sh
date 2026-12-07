@@ -3,7 +3,9 @@ set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$tmp/bin" "$tmp/template fixture" "$tmp/cache"
+mkdir -p "$tmp/bin" "$tmp/template fixture" "$tmp/cache" "$tmp/central/scripts"
+cp "$root/scripts/run-typescript-quality" "$tmp/central/scripts/"
+root="$tmp/central"
 cat > "$tmp/template fixture/generate.mjs" <<'JS'
 import { mkdirSync, writeFileSync } from 'node:fs';
 const [name, owner, destination] = process.argv.slice(2);
@@ -18,7 +20,7 @@ git -C "$tmp/template fixture" -c user.name=fixture -c user.email=fixture@exampl
 cat > "$tmp/bin/docker" <<'DOCKER'
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ $1 == buildx || $1 == pull ]]; then exit 0; fi
+if [[ $1 == pull ]]; then [[ $2 == "$TEST_IMAGE" ]]; exit; fi
 printf '%s\n' "$@" > "$DOCKER_ARGS"
 for argument in "$@"; do
   if [[ $argument == *:/etc/passwd:ro ]]; then
@@ -34,7 +36,7 @@ for argument in "$@"; do
 done
 if [[ ${DOCKER_STATUS:-0} != 0 ]]; then exit "$DOCKER_STATUS"; fi
 if [[ ${MOCK_GATE:-0} == 1 ]]; then exit 0; fi
-while [[ $# -gt 0 && $1 != local/typescript-quality-tools:node-26.13.0 ]]; do
+while [[ $# -gt 0 && $1 != "$TEST_IMAGE" ]]; do
   if [[ $1 == --workdir ]]; then cd "$2"; fi
   shift
 done
@@ -52,6 +54,17 @@ PY
 export PATH="$tmp/bin:$PATH" DOCKER_HOST="unix://$tmp/docker.sock" XDG_CACHE_HOME="$tmp/cache"
 export QUALITY_SOURCE_REVISION="$(git -C "$tmp/template fixture" rev-parse HEAD)" DOCKER_ARGS="$tmp/docker-args"
 export IDENTITY_PATH="$tmp/identity-path" IDENTITY_CAPTURE="$tmp/identity-capture" BASE_PATH="$tmp/base-path" BASE_CAPTURE="$tmp/base-capture"
+export TEST_IMAGE="ghcr.io/example/quality-tools@sha256:$(printf 'a%.0s' {1..64})"
+if "$root/scripts/run-typescript-quality" --generate "$tmp/template fixture" "$tmp/missing-pin" example-owner >/dev/null 2>&1; then
+  echo 'missing image pin accepted' >&2; exit 1
+fi
+[[ ! -e $DOCKER_ARGS ]]
+printf '%s\n' 'ghcr.io/example/quality-tools:latest' > "$root/scripts/typescript-quality-tools-image"
+if "$root/scripts/run-typescript-quality" --generate "$tmp/template fixture" "$tmp/invalid-pin" example-owner >/dev/null 2>&1; then
+  echo 'invalid image pin accepted' >&2; exit 1
+fi
+[[ ! -e $DOCKER_ARGS ]]
+printf '%s\n' "$TEST_IMAGE" > "$root/scripts/typescript-quality-tools-image"
 destination="$tmp/generated services/quality-check"
 "$root/scripts/run-typescript-quality" --generate "$tmp/template fixture" "$destination" example-owner
 node -e 'const p = require(process.argv[1]); if (p.name !== "quality-check" || p.owner !== "example-owner") process.exit(1)' "$destination/package.json"

@@ -46,17 +46,13 @@ elif [[ $mode == quality ]]; then
   printf '%s\n' '{"schema_version":1,"success":false,"failure":"quality-initialization-failed","source":{"revision":null,"lockfile_sha256":null,"toolchain":null},"checks":{},"security":{}}' > "$output"
 fi
 pin="$central/scripts/typescript-quality-tools-image"
-if [[ -f $pin ]]; then
-  image=$(<"$pin")
-  [[ $image =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]] || {
-    echo 'TypeScript quality image pin must be an immutable GHCR digest' >&2
-    exit 1
-  }
-  docker pull "$image"
-else
-  image=local/typescript-quality-tools:node-26.13.0
-  docker buildx build --load --file "$central/Dockerfile.typescript-quality-tools" --tag "$image" "$central"
-fi
+[[ -f $pin ]] || { echo 'TypeScript quality image pin is required' >&2; exit 1; }
+image=$(<"$pin")
+[[ $image =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]] || {
+  echo 'TypeScript quality image pin must be an immutable GHCR digest' >&2
+  exit 1
+}
+docker pull "$image"
 uid=$(id -u)
 gid=$(id -g)
 identity_dir=$(mktemp -d)
