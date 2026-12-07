@@ -8,6 +8,11 @@ on:
         required: false
         type: string
         default: rust
+      application-path:
+        description: Checked-out service directory (repository root or template).
+        required: false
+        type: string
+        default: .
 
 permissions:
   contents: read
@@ -33,10 +38,12 @@ jobs:
           SOURCE_REF: ${{ github.ref }}
           SOURCE_SHA: ${{ github.sha }}
           SERVICE_LANGUAGE: ${{ inputs.language }}
+          APPLICATION_PATH: ${{ inputs.application-path }}
         shell: bash
         run: |
           set -euo pipefail
           case "$SERVICE_LANGUAGE" in rust|typescript) ;; *) echo 'unsupported service language' >&2; exit 1 ;; esac
+          case "$SERVICE_LANGUAGE:$APPLICATION_PATH" in rust:.|typescript:.|typescript:template) ;; *) echo 'unsupported application directory' >&2; exit 1 ;; esac
           central/scripts/image-tags "$SOURCE_EVENT" "$SOURCE_REF" "$SOURCE_SHA" > /dev/null
 
   quality:
@@ -51,6 +58,8 @@ jobs:
     needs: validate
     if: ${{ inputs.language == 'typescript' }}
     uses: ./.github/workflows/typescript-quality.yml # zizmor: ignore[self-repository] run the quality workflow from the caller revision
+    with:
+      application-path: ${{ inputs.application-path }}
     permissions:
       contents: read
       pull-requests: read # Nested reusable workflow requests PR review access.
@@ -90,7 +99,7 @@ jobs:
       - name: Build OCI image archive
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         with:
-          context: .
+          context: ${{ inputs.application-path }}
           tags: local/service:build
           outputs: type=oci,dest=${{ runner.temp }}/image.tar
       - name: Smoke test dependency-backed readiness
@@ -98,52 +107,7 @@ jobs:
         run: |
           set -euo pipefail
           docker load --input "$RUNNER_TEMP/image.tar"
-          network=$(docker network create image-smoke)
-          # shellcheck disable=SC2329
-          cleanup() {
-            docker logs image-smoke >&2 || true
-            docker rm --force image-smoke smoke-postgres smoke-rabbitmq >/dev/null 2>&1 || true
-            docker network rm "$network" >/dev/null 2>&1 || true
-          }
-          trap cleanup EXIT
-          docker run --detach --name smoke-postgres --network "$network" \
-            --env POSTGRES_DB=service --env POSTGRES_USER=postgres --env POSTGRES_PASSWORD=postgres \
-            postgres:17.2-alpine
-          docker run --detach --name smoke-rabbitmq --network "$network" \
-            --env RABBITMQ_DEFAULT_USER=smoke --env RABBITMQ_DEFAULT_PASS=smoke \
-            rabbitmq:4.1-management-alpine@sha256:0536ef62227b73fa6930a8533b96f1f957a638010a5e04f3e770ba74c646dbf9
-          for _ in {1..30}; do
-            docker exec smoke-postgres pg_isready --username=postgres --dbname=service && break
-            sleep 1
-          done
-          docker exec smoke-postgres pg_isready --username=postgres --dbname=service
-          for _ in {1..30}; do
-            docker exec smoke-rabbitmq rabbitmq-diagnostics -q ping && break
-            sleep 1
-          done
-          docker exec smoke-rabbitmq rabbitmq-diagnostics -q ping
-          for _ in {1..30}; do
-            docker exec smoke-rabbitmq rabbitmq-diagnostics -q check_port_listener 15672 && break
-            sleep 1
-          done
-          docker exec smoke-rabbitmq rabbitmq-diagnostics -q check_port_listener 15672
-          docker exec smoke-rabbitmq rabbitmqctl enable_feature_flag stream_queue
-          docker exec smoke-rabbitmq rabbitmqctl set_policy --apply-to quorum_queues smoke-retry '^service\.image-smoke\.messages\.retry$' '{"dead-letter-strategy":"at-least-once","overflow":"reject-publish","dead-letter-exchange":""}'
-          docker run --detach --name image-smoke --network "$network" --publish 127.0.0.1::8080 \
-            --env SERVICE_OTLP_ENDPOINT=http://127.0.0.1:4318 \
-            --env SERVICE_DATABASE_URL=postgres://postgres:postgres@smoke-postgres:5432/service \
-            --env SERVICE_RABBITMQ_URL=amqp://smoke:smoke@smoke-rabbitmq:5672/%2f \
-            --env SERVICE_IDENTITY=image-smoke \
-            --env SERVICE_RABBITMQ_MANAGEMENT_URL=http://smoke:smoke@smoke-rabbitmq:15672 \
-            local/service:build
-          service_port=$(docker port image-smoke 8080/tcp | sed -E 's/.*:([0-9]+)$/\1/')
-          for _ in {1..30}; do
-            if curl --fail --silent --show-error "http://127.0.0.1:$service_port/health/ready"; then
-              exit 0
-            fi
-            sleep 1
-          done
-          exit 1
+          central/scripts/image-smoke local/service:build
       - name: Install pinned image security tools
         shell: bash
         run: |
@@ -199,6 +163,13 @@ jobs:
         with:
           name: image-transfer
           path: image-transfer
+      - name: Check out central publisher scripts
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: feddericovonwernich/service-workflows
+          ref: main
+          path: central
+          persist-credentials: false
       - name: Verify and load image transfer
         shell: bash
         run: |
@@ -222,27 +193,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          REGISTRY_IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}
-          SOURCE_SHA=$(<image-transfer/source.sha)
-          while IFS= read -r tag; do
-            docker tag local/service:build "$REGISTRY_IMAGE:$tag"
-            docker push "$REGISTRY_IMAGE:$tag"
-          done < image-transfer/tags.txt
-          digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$REGISTRY_IMAGE:sha-$SOURCE_SHA")
-          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
-          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          central/scripts/publish-candidate "ghcr.io/${GITHUB_REPOSITORY,,}" \
+            "$(<image-transfer/source.sha)" image-transfer/tags.txt
       - name: Download quality evidence
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: ${{ inputs.language == 'typescript' && 'typescript-quality-evidence' || 'quality-evidence' }}
           path: quality
-      - name: Check out central evidence schema
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          repository: feddericovonwernich/service-workflows
-          ref: main
-          path: central
-          persist-credentials: false
       - name: Add published image evidence
         env:
           REGISTRY_DIGEST: ${{ steps.registry.outputs.digest }}

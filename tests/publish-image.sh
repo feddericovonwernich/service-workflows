@@ -15,6 +15,43 @@ if "$TAGS" pull_request refs/pull/1/merge "$SHA" >/dev/null 2>&1; then
   exit 1
 fi
 
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/bin" "$tmp/scripts"
+cp "$ROOT/scripts/publish-candidate" "$tmp/scripts/"
+cat > "$tmp/scripts/image-smoke" <<'SH'
+#!/usr/bin/env bash
+echo "smoke $1" >> "$LOG"
+[[ ${FAIL_SMOKE:-0} == 0 ]]
+SH
+cat > "$tmp/bin/docker" <<'SH'
+#!/usr/bin/env bash
+echo "$*" >> "$LOG"
+if [[ $1 == buildx && $2 == imagetools && $3 == inspect ]]; then
+  printf 'sha256:%064d\n' 1
+fi
+SH
+chmod +x "$tmp/scripts/"* "$tmp/bin/docker"
+printf 'main\nsha-%s\n' "$SHA" > "$tmp/tags"
+for failure in 0 1; do
+  : > "$tmp/log"
+  : > "$tmp/output"
+  if PATH="$tmp/bin:$PATH" LOG="$tmp/log" FAIL_SMOKE="$failure" \
+      GITHUB_RUN_ID=42 GITHUB_RUN_ATTEMPT=1 GITHUB_OUTPUT="$tmp/output" \
+      "$tmp/scripts/publish-candidate" ghcr.io/example/service "$SHA" "$tmp/tags"; then
+    [[ $failure == 0 ]]
+    [[ $(grep -c '^buildx imagetools create ' "$tmp/log") == 2 ]]
+    grep -Fq 'digest=sha256:' "$tmp/output"
+  else
+    [[ $failure == 1 ]]
+    if grep -q '^buildx imagetools create ' "$tmp/log"; then
+      echo 'failed health check promoted a release tag' >&2
+      exit 1
+    fi
+    [[ ! -s $tmp/output ]]
+  fi
+done
+
 python3 - "$WORKFLOW" <<'PY'
 import hashlib
 import io
@@ -47,14 +84,16 @@ def require(condition, message):
         raise SystemExit(f"publisher workflow contract failed: {message}")
 
 inputs = workflow["on"]["workflow_call"]["inputs"]
-require(set(inputs) == {"language"} and inputs["language"]["default"] == "rust" and inputs["language"]["type"] == "string",
-        "language is the only input and defaults to Rust")
+require(set(inputs) == {"language", "application-path"} and inputs["language"]["default"] == "rust"
+        and inputs["application-path"]["default"] == ".",
+        "language and application directory have backwards-compatible defaults")
 validation = step("validate", "Validate caller event and ref")
 require(validation["env"] == {
     "SOURCE_EVENT": "${{ github.event_name }}",
     "SOURCE_REF": "${{ github.ref }}",
     "SOURCE_SHA": "${{ github.sha }}",
     "SERVICE_LANGUAGE": "${{ inputs.language }}",
+    "APPLICATION_PATH": "${{ inputs.application-path }}",
 }, "validation derives event, ref, and SHA from caller context")
 require('central/scripts/image-tags "$SOURCE_EVENT" "$SOURCE_REF" "$SOURCE_SHA" > /dev/null' in executable_lines(validation["run"]),
         "validation rejects unsupported caller context before quality")
@@ -62,10 +101,13 @@ with tempfile.TemporaryDirectory() as directory:
     os.symlink(os.path.dirname(os.path.dirname(os.path.dirname(sys.argv[1]))), os.path.join(directory, "central"))
     env = dict(os.environ, SOURCE_EVENT="push", SOURCE_REF="refs/heads/main",
                SOURCE_SHA="0123456789abcdef0123456789abcdef01234567")
-    for language, allowed in (("rust", True), ("typescript", True), ("other", False), ("", False)):
+    for language, path, allowed in (("rust", ".", True), ("typescript", ".", True),
+                                    ("typescript", "template", True), ("rust", "template", False),
+                                    ("typescript", "../service", False), ("other", ".", False)):
         env["SERVICE_LANGUAGE"] = language
+        env["APPLICATION_PATH"] = path
         result = subprocess.run(["bash", "-c", validation["run"]], cwd=directory, env=env, capture_output=True)
-        require((result.returncode == 0) == allowed, f"language validation: {language!r}")
+        require((result.returncode == 0) == allowed, f"language/directory validation: {language!r}/{path!r}")
 
 quality = jobs["quality"]
 ts_quality = jobs["quality_typescript"]
@@ -83,28 +125,18 @@ require(build["if"] == "${{ !cancelled() && needs.validate.result == 'success' &
 checkout = step("build", "Check out caller service")
 require(checkout["with"]["ref"] == "${{ github.sha }}", "caller service checkout uses exact caller SHA")
 derive_tags = step("build", "Derive allowed tags")
-require(derive_tags["env"] == {k: v for k, v in validation["env"].items() if k != "SERVICE_LANGUAGE"}, "build derives tag identity from caller context")
+require(derive_tags["env"] == {k: v for k, v in validation["env"].items() if k not in ("SERVICE_LANGUAGE", "APPLICATION_PATH")}, "build derives tag identity from caller context")
 require('central/scripts/image-tags "$SOURCE_EVENT" "$SOURCE_REF" "$SOURCE_SHA" > "$RUNNER_TEMP/tags.txt"' in executable_lines(derive_tags["run"]),
         "build tags come from the central tag policy")
 smoke = executable_lines(step("build", "Smoke test dependency-backed readiness")["run"])
-for required_line in (
-    'network=$(docker network create image-smoke)',
-    'postgres:17.2-alpine',
-    'rabbitmq:4.1-management-alpine@sha256:0536ef62227b73fa6930a8533b96f1f957a638010a5e04f3e770ba74c646dbf9',
-    'SERVICE_IDENTITY=image-smoke',
-    'SERVICE_RABBITMQ_MANAGEMENT_URL=http://smoke:smoke@smoke-rabbitmq:15672',
-    'dead-letter-strategy',
-    'SERVICE_OTLP_ENDPOINT=http://127.0.0.1:4318',
-    'SERVICE_DATABASE_URL=postgres://postgres:postgres@smoke-postgres:5432/service',
-    'SERVICE_RABBITMQ_URL=amqp://smoke:smoke@smoke-rabbitmq:5672/%2f',
-    'curl --fail --silent --show-error "http://127.0.0.1:$service_port/health/ready"',
-):
-    require(any(required_line in line for line in smoke),
-            f"smoke waits for dependency-backed readiness: {required_line}")
-require(not any("SERVICE_LANGUAGE" in line for line in smoke),
-        "Rust and TypeScript both exercise the same RabbitMQ management and retry policy")
-archive_load = 'docker load --input "$RUNNER_TEMP/image.tar"'
-service_start = 'docker run --detach --name image-smoke --network "$network" --publish 127.0.0.1::8080 \\'
+require('docker load --input "$RUNNER_TEMP/image.tar"' in smoke and
+        'central/scripts/image-smoke local/service:build' in smoke,
+        "build smoke tests the loaded image with the shared dependency-backed smoke test")
+smoke_script = (Path(sys.argv[1]).resolve().parents[2] / "scripts/image-smoke").read_text()
+for required in ("postgres:17.2-alpine", "rabbitmq:4.1-management-alpine",
+                 "SERVICE_IDENTITY=image-smoke", "SERVICE_RABBITMQ_MANAGEMENT_URL",
+                 "dead-letter-strategy", "/health/ready"):
+    require(required in smoke_script, f"dependency-backed smoke includes {required}")
 
 with tempfile.TemporaryDirectory() as directory:
     base = Path(directory)
@@ -146,8 +178,8 @@ output.write_bytes(payload)
                    RUNNER_TEMP=str(runner), CORRUPT=corrupt)
         result = subprocess.run(["bash", "-c", install_tools], cwd=work, env=env, capture_output=True)
         require((result.returncode == 0) == (corrupt == ""), f"tool checksum verification: {corrupt or 'valid'}")
-require(archive_load in smoke and service_start in smoke and smoke.index(archive_load) < smoke.index(service_start),
-        "smoke loads the OCI archive before starting the service")
+require(smoke.index('docker load --input "$RUNNER_TEMP/image.tar"') <
+        smoke.index('central/scripts/image-smoke local/service:build'), "archive loaded before smoke")
 
 
 publish = jobs["publish"]
@@ -164,23 +196,9 @@ for name, job in jobs.items():
         write_jobs.add(name)
 require(write_jobs == {"publish"}, "only publish has effective package-write permission")
 
-publish_lines = [
-    line
-    for action in publish["steps"]
-    for line in executable_lines(action.get("run", ""))
-]
-push_lines = [line for line in publish_lines if re.search(r"\bdocker(?:\s+image)?\s+push\b", line)]
-require(push_lines == ['docker push "$REGISTRY_IMAGE:$tag"'], "publish has one tag-driven push")
-publish_step = executable_lines(step("publish", "Publish verified image")["run"])
-require("while IFS= read -r tag; do" in publish_step, "publish iterates build-generated tags")
-tag_file_lines = [line for line in publish_lines if "tags.txt" in line]
-require(tag_file_lines == ["done < image-transfer/tags.txt"],
-        "publish reads only the generated tag file and never overwrites it")
-require('digest=$(docker buildx imagetools inspect --format \'{{.Manifest.Digest}}\' "$REGISTRY_IMAGE:sha-$SOURCE_SHA")' in publish_step,
-        "publish queries the registry manifest digest")
-require("[[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]" in publish_step, "registry digest is validated")
-require("printf 'digest=%s\\n' \"$digest\" >> \"$GITHUB_OUTPUT\"" in publish_step,
-        "publish exports the queried digest")
+publish_step = step("publish", "Publish verified image")["run"]
+require('central/scripts/publish-candidate' in publish_step and
+        'image-transfer/tags.txt' in publish_step, "publish verifies candidate before tag promotion")
 evidence_step = step("publish", "Add published image evidence")
 require(evidence_step["env"] == {
     "REGISTRY_DIGEST": "${{ steps.registry.outputs.digest }}",

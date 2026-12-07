@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $# == 3 ]] || { echo 'usage: publish-candidate <registry-image> <source-sha> <tags-file>' >&2; exit 2; }
+image=$1
+sha=$2
+tags=$3
+[[ $image =~ ^ghcr\.io/[a-z0-9._/-]+$ && $sha =~ ^[0-9a-f]{40}$ && ${GITHUB_RUN_ID:-} =~ ^[0-9]+$ && ${GITHUB_RUN_ATTEMPT:-} =~ ^[0-9]+$ ]] || {
+  echo 'invalid publication context' >&2; exit 1;
+}
+candidate="$image:candidate-$sha-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+docker tag local/service:build "$candidate"
+docker push "$candidate"
+digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$candidate")
+[[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo 'invalid candidate digest' >&2; exit 1; }
+docker pull "$image@$digest"
+"$(dirname "$0")/image-smoke" "$image@$digest"
+while IFS= read -r tag; do
+  [[ $tag =~ ^[a-z0-9_][a-z0-9_.-]{0,127}$ ]] || { echo 'invalid image tag' >&2; exit 1; }
+  docker buildx imagetools create --prefer-index=false --tag "$image:$tag" "$image@$digest"
+  actual=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$image:$tag")
+  [[ $actual == "$digest" ]] || { echo 'promoted digest differs from verified image' >&2; exit 1; }
+done < "$tags"
+printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"

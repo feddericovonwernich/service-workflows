@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $# == 1 ]] || { echo 'usage: image-smoke <image>' >&2; exit 2; }
+network=$(docker network create image-smoke)
+# shellcheck disable=SC2329
+cleanup() {
+  docker logs image-smoke >&2 || true
+  docker rm --force image-smoke smoke-postgres smoke-rabbitmq >/dev/null 2>&1 || true
+  docker network rm "$network" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+docker run --detach --name smoke-postgres --network "$network" \
+  --env POSTGRES_DB=service --env POSTGRES_USER=postgres --env POSTGRES_PASSWORD=postgres \
+  postgres:17.2-alpine
+docker run --detach --name smoke-rabbitmq --network "$network" \
+  --env RABBITMQ_DEFAULT_USER=smoke --env RABBITMQ_DEFAULT_PASS=smoke \
+  rabbitmq:4.1-management-alpine@sha256:0536ef62227b73fa6930a8533b96f1f957a638010a5e04f3e770ba74c646dbf9
+for _ in {1..30}; do
+  docker exec smoke-postgres pg_isready --username=postgres --dbname=service && break
+  sleep 1
+done
+docker exec smoke-postgres pg_isready --username=postgres --dbname=service
+for _ in {1..30}; do
+  docker exec smoke-rabbitmq rabbitmq-diagnostics -q ping && break
+  sleep 1
+done
+docker exec smoke-rabbitmq rabbitmq-diagnostics -q ping
+for _ in {1..30}; do
+  docker exec smoke-rabbitmq rabbitmq-diagnostics -q check_port_listener 15672 && break
+  sleep 1
+done
+docker exec smoke-rabbitmq rabbitmq-diagnostics -q check_port_listener 15672
+docker exec smoke-rabbitmq rabbitmqctl enable_feature_flag stream_queue
+docker exec smoke-rabbitmq rabbitmqctl set_policy --apply-to quorum_queues smoke-retry '^service\.image-smoke\.messages\.retry$' '{"dead-letter-strategy":"at-least-once","overflow":"reject-publish","dead-letter-exchange":""}'
+docker run --detach --name image-smoke --network "$network" --publish 127.0.0.1::8080 \
+  --env SERVICE_OTLP_ENDPOINT=http://127.0.0.1:4318 \
+  --env SERVICE_DATABASE_URL=postgres://postgres:postgres@smoke-postgres:5432/service \
+  --env SERVICE_RABBITMQ_URL=amqp://smoke:smoke@smoke-rabbitmq:5672/%2f \
+  --env SERVICE_IDENTITY=image-smoke \
+  --env SERVICE_RABBITMQ_MANAGEMENT_URL=http://smoke:smoke@smoke-rabbitmq:15672 \
+  "$1"
+service_port=$(docker port image-smoke 8080/tcp | sed -E 's/.*:([0-9]+)$/\1/')
+for _ in {1..30}; do
+  if curl --fail --silent --show-error "http://127.0.0.1:$service_port/health/ready"; then
+    exit 0
+  fi
+  sleep 1
+done
+exit 1

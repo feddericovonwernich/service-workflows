@@ -38,7 +38,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -d '' shell_files < <(find scripts tests -type f \( -name '*.sh' -o -path 'scripts/quality-gate' -o -path 'scripts/run-quality' -o -path 'scripts/run-typescript-quality' -o -path 'scripts/typescript-trivy-scan' -o -path 'scripts/check-quality-tools-image' -o -path 'scripts/image-tags' -o -path 'scripts/check-exception-review' -o -path 'scripts/mutation-gate' \) -print0)
+          mapfile -d '' shell_files < <(find scripts tests -type f \( -name '*.sh' -o -path 'scripts/quality-gate' -o -path 'scripts/run-quality' -o -path 'scripts/run-typescript-quality' -o -path 'scripts/typescript-trivy-scan' -o -path 'scripts/check-quality-tools-image' -o -path 'scripts/image-tags' -o -path 'scripts/image-smoke' -o -path 'scripts/publish-candidate' -o -path 'scripts/check-exception-review' -o -path 'scripts/mutation-gate' \) -print0)
           ((${#shell_files[@]} > 0))
           bash -n "${shell_files[@]}"
           shellcheck --external-sources --shell=bash "${shell_files[@]}"
