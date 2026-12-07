@@ -192,6 +192,26 @@ output.write_bytes(payload)
         require((result.returncode == 0) == (corrupt == ""), f"tool checksum verification: {corrupt or 'valid'}")
 require(smoke.index('docker load --input "$RUNNER_TEMP/image.tar"') <
         smoke.index('central/scripts/image-smoke local/service:build'), "archive loaded before smoke")
+with tempfile.TemporaryDirectory() as directory:
+    source = Path(directory) / "build-runner"
+    target = Path(directory) / "publish-runner"
+    source.mkdir()
+    target.mkdir()
+    (source / "image.tar").write_bytes(b"verified image")
+    scan = executable_lines(step("build", "Scan image and generate SBOM")["run"])
+    checksum_command = next(line for line in scan if "image.tar.sha256" in line)
+    subprocess.run(["bash", "-c", checksum_command], check=True, env=dict(os.environ, RUNNER_TEMP=str(source)))
+    for name in ("image.tar", "image.tar.sha256"):
+        (source / name).rename(target / name)
+    source.rmdir()
+    require(subprocess.run(["sha256sum", "--check", "image.tar.sha256"], cwd=target,
+                           capture_output=True).returncode == 0,
+            "image checksum verifies after transfer to a different runner")
+    (target / "image.tar").write_bytes(b"tampered image")
+    require(subprocess.run(["sha256sum", "--check", "image.tar.sha256"], cwd=target,
+                           capture_output=True).returncode != 0,
+            "transferred image corruption is rejected")
+
 
 
 publish = jobs["publish"]
