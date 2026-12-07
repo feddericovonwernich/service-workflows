@@ -28,7 +28,7 @@ cat > "$tmp/bin/docker" <<'SH'
 #!/usr/bin/env bash
 echo "$*" >> "$LOG"
 if [[ ${BROKER_FAILED:-0} == 1 ]]; then
-  if [[ $1 == exec && $2 == smoke-rabbitmq ]]; then exit 1; fi
+  if [[ $1 == exec && $2 == --user && $3 == rabbitmq && $4 == smoke-rabbitmq ]]; then exit 1; fi
   if [[ $1 == inspect ]]; then echo false; fi
 fi
 if [[ $1 == buildx && $2 == imagetools && $3 == inspect ]]; then

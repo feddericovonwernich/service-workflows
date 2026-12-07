@@ -25,18 +25,18 @@ for _ in {1..30}; do
 done
 docker exec smoke-postgres pg_isready --username=postgres --dbname=service
 for _ in {1..30}; do
-  docker exec smoke-rabbitmq rabbitmq-diagnostics -q ping && break
+  docker exec --user rabbitmq smoke-rabbitmq rabbitmq-diagnostics -q ping && break
   [[ $(docker inspect --format '{{.State.Running}}' smoke-rabbitmq) == true ]] || exit 1
   sleep 1
 done
-docker exec smoke-rabbitmq rabbitmq-diagnostics -q ping
+docker exec --user rabbitmq smoke-rabbitmq rabbitmq-diagnostics -q ping
 for _ in {1..30}; do
-  docker exec smoke-rabbitmq rabbitmq-diagnostics -q check_port_listener 15672 && break
+  docker exec --user rabbitmq smoke-rabbitmq rabbitmq-diagnostics -q check_port_listener 15672 && break
   sleep 1
 done
-docker exec smoke-rabbitmq rabbitmq-diagnostics -q check_port_listener 15672
-docker exec smoke-rabbitmq rabbitmqctl enable_feature_flag stream_queue
-docker exec smoke-rabbitmq rabbitmqctl set_policy --apply-to quorum_queues smoke-retry '^service\.image-smoke\.messages\.retry$' '{"dead-letter-strategy":"at-least-once","overflow":"reject-publish","dead-letter-exchange":""}'
+docker exec --user rabbitmq smoke-rabbitmq rabbitmq-diagnostics -q check_port_listener 15672
+docker exec --user rabbitmq smoke-rabbitmq rabbitmqctl enable_feature_flag stream_queue
+docker exec --user rabbitmq smoke-rabbitmq rabbitmqctl set_policy --apply-to quorum_queues smoke-retry '^service\.image-smoke\.messages\.retry$' '{"dead-letter-strategy":"at-least-once","overflow":"reject-publish","dead-letter-exchange":""}'
 docker run --detach --name image-smoke --network "$network" --publish 127.0.0.1::8080 \
   --env SERVICE_OTLP_ENDPOINT=http://127.0.0.1:4318 \
   --env SERVICE_DATABASE_URL=postgres://postgres:postgres@smoke-postgres:5432/service \
