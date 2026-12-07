@@ -2,9 +2,16 @@ name: publish-image
 
 on:
   workflow_call:
+    inputs:
+      language:
+        description: Service language (rust or typescript).
+        required: false
+        type: string
+        default: rust
 
 permissions:
   contents: read
+  pull-requests: read # Nested quality workflows retain PR review permissions.
 
 jobs:
   validate:
@@ -25,21 +32,33 @@ jobs:
           SOURCE_EVENT: ${{ github.event_name }}
           SOURCE_REF: ${{ github.ref }}
           SOURCE_SHA: ${{ github.sha }}
+          SERVICE_LANGUAGE: ${{ inputs.language }}
         shell: bash
         run: |
           set -euo pipefail
+          case "$SERVICE_LANGUAGE" in rust|typescript) ;; *) echo 'unsupported service language' >&2; exit 1 ;; esac
           central/scripts/image-tags "$SOURCE_EVENT" "$SOURCE_REF" "$SOURCE_SHA" > /dev/null
 
   quality:
     needs: validate
+    if: ${{ inputs.language == 'rust' }}
     uses: ./.github/workflows/quality.yml # zizmor: ignore[self-repository] run the quality workflow from the caller revision
     permissions:
       contents: read
-      pull-requests: read # Needed to inspect exception-review approvals in the reusable quality workflow.
+      pull-requests: read # Nested reusable workflow requests PR review access.
+
+  quality_typescript:
+    needs: validate
+    if: ${{ inputs.language == 'typescript' }}
+    uses: ./.github/workflows/typescript-quality.yml # zizmor: ignore[self-repository] run the quality workflow from the caller revision
+    permissions:
+      contents: read
+      pull-requests: read # Nested reusable workflow requests PR review access.
 
   build:
     name: Build and scan service image
-    needs: [validate, quality]
+    needs: [validate, quality, quality_typescript]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && ((inputs.language == 'rust' && needs.quality.result == 'success' && needs.quality_typescript.result == 'skipped') || (inputs.language == 'typescript' && needs.quality_typescript.result == 'success' && needs.quality.result == 'skipped')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -92,7 +111,7 @@ jobs:
             postgres:17.2-alpine
           docker run --detach --name smoke-rabbitmq --network "$network" \
             --env RABBITMQ_DEFAULT_USER=smoke --env RABBITMQ_DEFAULT_PASS=smoke \
-            rabbitmq:4.1-alpine
+            rabbitmq:4.1-management-alpine@sha256:0536ef62227b73fa6930a8533b96f1f957a638010a5e04f3e770ba74c646dbf9
           for _ in {1..30}; do
             docker exec smoke-postgres pg_isready --username=postgres --dbname=service && break
             sleep 1
@@ -103,10 +122,19 @@ jobs:
             sleep 1
           done
           docker exec smoke-rabbitmq rabbitmq-diagnostics -q ping
+          for _ in {1..30}; do
+            docker exec smoke-rabbitmq rabbitmq-diagnostics -q check_port_listener 15672 && break
+            sleep 1
+          done
+          docker exec smoke-rabbitmq rabbitmq-diagnostics -q check_port_listener 15672
+          docker exec smoke-rabbitmq rabbitmqctl enable_feature_flag stream_queue
+          docker exec smoke-rabbitmq rabbitmqctl set_policy --apply-to quorum_queues smoke-retry '^service\.image-smoke\.messages\.retry$' '{"dead-letter-strategy":"at-least-once","overflow":"reject-publish","dead-letter-exchange":""}'
           docker run --detach --name image-smoke --network "$network" --publish 127.0.0.1::8080 \
             --env SERVICE_OTLP_ENDPOINT=http://127.0.0.1:4318 \
             --env SERVICE_DATABASE_URL=postgres://postgres:postgres@smoke-postgres:5432/service \
             --env SERVICE_RABBITMQ_URL=amqp://smoke:smoke@smoke-rabbitmq:5672/%2f \
+            --env SERVICE_IDENTITY=image-smoke \
+            --env SERVICE_RABBITMQ_MANAGEMENT_URL=http://smoke:smoke@smoke-rabbitmq:15672 \
             local/service:build
           service_port=$(docker port image-smoke 8080/tcp | sed -E 's/.*:([0-9]+)$/\1/')
           for _ in {1..30}; do
@@ -124,14 +152,14 @@ jobs:
             https://github.com/aquasecurity/trivy/releases/download/v0.76.2/trivy_0.76.2_Linux-64bit.tar.gz
           curl --fail --location --retry 3 --output trivy.sha256sum \
             https://github.com/aquasecurity/trivy/releases/download/v0.76.2/trivy_0.76.2_checksums.txt
-          grep '  trivy_0.76.2_Linux-64bit.tar.gz$' trivy.sha256sum | sha256sum --check --status
+          printf '%s  trivy.tar.gz\n' "$(grep '  trivy_0.76.2_Linux-64bit.tar.gz$' trivy.sha256sum | cut -d' ' -f1)" | sha256sum --check --status
           tar -xzf trivy.tar.gz trivy
           install -m 0755 trivy "$RUNNER_TEMP/trivy"
           curl --fail --location --retry 3 --output syft.tar.gz \
             https://github.com/anchore/syft/releases/download/v1.57.2/syft_1.57.2_linux_amd64.tar.gz
           curl --fail --location --retry 3 --output syft.sha256sum \
             https://github.com/anchore/syft/releases/download/v1.57.2/syft_1.57.2_checksums.txt
-          grep '  syft_1.57.2_linux_amd64.tar.gz$' syft.sha256sum | sha256sum --check --status
+          printf '%s  syft.tar.gz\n' "$(grep '  syft_1.57.2_linux_amd64.tar.gz$' syft.sha256sum | cut -d' ' -f1)" | sha256sum --check --status
           tar -xzf syft.tar.gz syft
           install -m 0755 syft "$RUNNER_TEMP/syft"
       - name: Scan image and generate SBOM
@@ -206,7 +234,7 @@ jobs:
       - name: Download quality evidence
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: quality-evidence
+          name: ${{ inputs.language == 'typescript' && 'typescript-quality-evidence' || 'quality-evidence' }}
           path: quality
       - name: Check out central evidence schema
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -218,16 +246,23 @@ jobs:
       - name: Add published image evidence
         env:
           REGISTRY_DIGEST: ${{ steps.registry.outputs.digest }}
+          SERVICE_LANGUAGE: ${{ inputs.language }}
         shell: bash
         run: |
           set -euo pipefail
           [[ $REGISTRY_DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]
           python3 -m pip install --disable-pip-version-check check-jsonschema==0.36.0
+          evidence=quality/quality-evidence.json
+          schema=central/schemas/quality-evidence.schema.json
+          if [[ $SERVICE_LANGUAGE == typescript ]]; then
+            evidence=quality/quality.json
+            schema=central/schemas/typescript-evidence.schema.json
+          fi
           jq --arg digest "$REGISTRY_DIGEST" --arg sbom 'artifact://image-transfer/sbom.spdx.json' \
             '.image = {digest: $digest, sbom_reference: $sbom}' \
-            quality/quality-evidence.json > quality/quality-evidence.updated.json
+            "$evidence" > quality/quality-evidence.updated.json
           mv quality/quality-evidence.updated.json quality/quality-evidence.json
-          check-jsonschema --schemafile central/schemas/quality-evidence.schema.json quality/quality-evidence.json
+          check-jsonschema --schemafile "$schema" quality/quality-evidence.json
       - name: Upload published image evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

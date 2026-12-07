@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+from collections import Counter
+import base64
+import binascii
+import datetime
+import hashlib
+import hmac
+import http.client
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import tarfile
+import urllib.parse
+import urllib.request
+import zlib
+from pathlib import Path
+
+ALLOWED = {'MIT', 'Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', 'ISC', 'Zlib', 'Unicode-3.0',
+           'BlueOak-1.0.0', '0BSD', 'Unlicense', 'CC-BY-4.0', 'MPL-2.0'}
+def run_logged(command, root, log):
+    with subprocess.Popen(command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
+        while chunk := process.stdout.read1(65536):
+            log.write(chunk)
+            log.flush()
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+        status = process.wait()
+    if status:
+        raise subprocess.CalledProcessError(status, command)
+
+def run_named(name, command, root, log):
+    print(f'[typescript-quality] {name}', flush=True)
+    run_logged(command, root, log)
+
+
+def coverage_ok(covered, total):
+    return type(covered) is int and type(total) is int and total > 0 and 0 <= covered <= total and covered * 5 > total * 4
+
+def verify_generated_sources(root, generated):
+    if not generated.exists(): return
+    if generated.is_symlink() or not generated.is_dir() or not generated.resolve().is_relative_to((root / 'src').resolve()): raise ValueError('invalid generated sources')
+    plugin = root / 'node_modules/@bufbuild/protoc-gen-es'
+    metadata = load(plugin / 'package.json')
+    if metadata.get('name') != '@bufbuild/protoc-gen-es' or metadata.get('version') != '2.11.0':
+        raise ValueError('invalid protobuf generator')
+    template = json.dumps({'version': 'v2', 'plugins': [{'local': str(plugin / 'bin/protoc-gen-es'), 'out': 'generated', 'opt': 'target=ts'}]})
+    with tempfile.TemporaryDirectory() as directory:
+        subprocess.run(['buf', 'generate', '--template', template, '--output', directory], cwd=root, check=True)
+        expected_root = Path(directory) / 'generated'
+        def files(path):
+            if not path.exists(): return {}
+            result = {}
+            for file in path.rglob('*'):
+                if file.is_symlink(): raise ValueError('generated source symlink')
+                if file.is_file(): result[file.relative_to(path)] = file.read_bytes()
+            return result
+        if files(generated) != files(expected_root): raise ValueError('generated sources differ from protobuf output')
+
+def production_sources(root):
+    source = (root / 'src').resolve(strict=True)
+    if (root / 'src').is_symlink(): raise ValueError('source symlink')
+    if not source.is_relative_to(root.resolve()): raise ValueError('source outside checkout')
+    generated = source / 'contracts/generated'
+    verify_generated_sources(root, generated)
+    forbidden = {'test', 'tests', '__tests__'}
+    extensions = {'.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts'}
+    expected = set()
+    for path in source.rglob('*'):
+        if path.is_symlink(): raise ValueError('source symlink')
+        relative = path.relative_to(source)
+        if not path.is_file() or path.suffix not in extensions: continue
+        if path.is_relative_to(generated): continue
+        if any(part in forbidden for part in relative.parts) or re.search(r'\.(test|spec)\.[cm]?[jt]sx?$', path.name):
+            raise ValueError('tests must be outside src')
+        if re.search(r'\.d\.[cm]?ts$', path.name): continue
+        canonical = path.resolve(strict=True)
+        if not canonical.is_relative_to(source): raise ValueError('source outside src')
+        expected.add(canonical)
+    return expected
+
+def production_coverage(report, root):
+    try:
+        expected = production_sources(root)
+        files = [(Path(name).resolve(strict=True), data['lines']) for name, data in report.items() if name != 'total']
+        if not files or {path for path, _ in files} != expected or len(files) != len(expected): return False
+        for path, lines in files:
+            if type(lines['covered']) is not int or type(lines['total']) is not int or not 0 <= lines['covered'] <= lines['total']: return False
+        total = report['total']['lines']
+        return (sum(lines['covered'] for _, lines in files) == total['covered'] and
+                sum(lines['total'] for _, lines in files) == total['total'] and
+                coverage_ok(total['covered'], total['total']))
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, subprocess.SubprocessError): return False
+
+
+def excepted(package, issue, exceptions):
+    return any(e['package_or_component'] == package and e['license_or_advisory_id'] == issue for e in exceptions)
+
+def license_ok(expression, package, exceptions):
+    if not isinstance(expression, str) or not expression:
+        expression = 'UNKNOWN'
+    if excepted(package, expression, exceptions):
+        return True
+    tokens = re.findall(r'\(|\)|[A-Za-z0-9.+-]+', expression)
+    if ''.join(tokens) != re.sub(r'\s+', '', expression):
+        return False
+    pos = 0
+    def atom():
+        nonlocal pos
+        if pos == len(tokens): raise ValueError()
+        token = tokens[pos]; pos += 1
+        if token == '(':
+            value = either()
+            if pos == len(tokens) or tokens[pos] != ')': raise ValueError()
+            pos += 1
+            return value
+        if token in ('AND', 'OR', ')', 'WITH'): raise ValueError()
+        return token in ALLOWED or excepted(package, token, exceptions) or (package == 'webpki-root-certs' and token == 'CDLA-Permissive-2.0')
+    def both():
+        nonlocal pos
+        value = atom()
+        while pos < len(tokens) and tokens[pos] == 'AND':
+            pos += 1
+            rhs = atom()
+            value = value and rhs
+        return value
+    def either():
+        nonlocal pos
+        value = both()
+        while pos < len(tokens) and tokens[pos] == 'OR':
+            pos += 1
+            rhs = both()
+            value = value or rhs
+        return value
+    try:
+        value = either()
+        return pos == len(tokens) and value
+    except ValueError:
+        return False
+
+def mutation_inventory(root, sources):
+    analyzer = Path(__file__).resolve().parent / 'typescript-mutation-inventory.mjs'
+    result = subprocess.run(['node', str(analyzer), str(root)], input=json.dumps(sorted(str(p) for p in sources)),
+                            text=True, stdout=subprocess.PIPE, check=True)
+    inventory = json.loads(result.stdout)
+    if not isinstance(inventory, dict): raise ValueError('invalid mutation inventory')
+    converted = {Path(path).resolve(strict=True): mutants for path, mutants in inventory.items()}
+    if set(converted) != sources or len(converted) != len(inventory) or not all(isinstance(items, list) for items in converted.values()):
+        raise ValueError('invalid mutation inventory')
+    return converted
+
+def mutant_signature(mutant):
+    name, replacement, location = mutant['mutatorName'], mutant['replacement'], mutant['location']
+    if not isinstance(name, str) or not name or not isinstance(replacement, str): raise ValueError('invalid mutant')
+    positions = []
+    for point in ('start', 'end'):
+        for coordinate in ('line', 'column'):
+            value = location[point][coordinate]
+            if type(value) is not int or value < 1: raise ValueError('invalid mutant location')
+            positions.append(value)
+    return name, replacement, *positions
+
+def mutation_ok(report, root, nonmutable_evidence=None):
+    try:
+        sources = production_sources(root)
+        inventory = mutation_inventory(root, sources)
+        reported = {}
+        for name, file in report['files'].items():
+            path = Path(name)
+            if path.is_absolute() or '..' in path.parts: return False
+            canonical = (root / path).resolve(strict=True)
+            if canonical not in sources or canonical in reported or not isinstance(file['mutants'], list): return False
+            reported[canonical] = file['mutants']
+        statuses = []
+        for path, expected in inventory.items():
+            actual = reported.get(path, [])
+            if Counter(map(mutant_signature, expected)) != Counter(map(mutant_signature, actual)): return False
+            statuses.extend(mutant['status'] for mutant in actual)
+        if any(s not in ('Killed', 'Timeout', 'Survived', 'NoCoverage') for s in statuses): return False
+        detected = sum(s in ('Killed', 'Timeout') for s in statuses)
+        total = len(statuses)
+        passed = total > 0 and detected * 5 >= total * 4
+        if passed and nonmutable_evidence is not None:
+            nonmutable_evidence.extend(sorted(str(path.relative_to(root)) for path, mutants in inventory.items() if not mutants))
+        return passed
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, subprocess.SubprocessError): return False
+
+def integration_ok(report):
+    try:
+        suites = report['testResults']
+        return all(any(needle in s['name'].lower() and any(a['status'] == 'passed' for a in s['assertionResults']) for s in suites) for needle in ('postgres', 'rabbitmq'))
+    except (KeyError, TypeError, AttributeError): return False
+
+def security_ok(report, exceptions):
+    try:
+        if not isinstance(report['Results'], list): return False
+        for result in report['Results']:
+            vulns = result.get('Vulnerabilities', []) or []
+            if not isinstance(vulns, list): return False
+            for v in vulns:
+                if not all(isinstance(v.get(k), str) and v[k] for k in ('PkgName', 'VulnerabilityID', 'Severity')): return False
+                if v['Severity'] not in ('UNKNOWN', 'LOW', 'MEDIUM', 'HIGH', 'CRITICAL'): return False
+                if v['Severity'] in ('HIGH', 'CRITICAL') and not excepted(v['PkgName'], v['VulnerabilityID'], exceptions): return False
+        return True
+    except (KeyError, TypeError, AttributeError): return False
+
+def load(path):
+    with open(path, encoding='utf-8') as f: return json.load(f)
+
+def exceptions_for(root):
+    path = root / '.quality-exceptions.json'
+    if not path.exists(): return []
+    exceptions = load(path)
+    if not isinstance(exceptions, list): raise ValueError('invalid exceptions')
+    for e in exceptions:
+        if not isinstance(e, dict): raise ValueError('invalid exception')
+        for key in ('package_or_component', 'license_or_advisory_id', 'reason', 'approving_owner', 'compensating_controls', 'expiry'):
+            if not isinstance(e.get(key), str) or not e[key].strip(): raise ValueError('invalid exception')
+        expiry = datetime.date.fromisoformat(e['expiry'])
+        if expiry.isoformat() != e['expiry'] or expiry < datetime.datetime.now(datetime.timezone.utc).date(): raise ValueError('expired exception')
+    return exceptions
+
+def verified_mit_license(package_dir):
+    body = (
+        'Permission is hereby granted, free of charge, to any person obtaining a copy '
+        'of this software and associated documentation files (the "Software"), to '
+        'deal in the Software without restriction, including without limitation the '
+        'rights to use, copy, modify, merge, publish, distribute, sublicense, and/or '
+        'sell copies of the Software, and to permit persons to whom the Software is '
+        'furnished to do so, subject to the following conditions: '
+        'The above copyright notice and this permission notice shall be included in '
+        'all copies or substantial portions of the Software. '
+        'THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR '
+        'IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, '
+        'FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE '
+        'AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER '
+        'LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING '
+        'FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS '
+        'IN THE SOFTWARE.'
+    )
+    found = []
+    for name in ('LICENSE', 'LICENSE.txt', 'LICENSE.md'):
+        path = package_dir / name
+        if not path.exists(): continue
+        if not path.is_file() or not path.resolve(strict=True).is_relative_to(package_dir): return None
+        data = path.read_bytes()
+        try: text = data.decode('utf-8-sig')
+        except UnicodeDecodeError: return None
+        prefix, separator, rest = text.partition('Permission is hereby granted')
+        if not separator or ' '.join((separator + rest).split()) != body: return None
+        lines = [line.strip() for line in prefix.splitlines() if line.strip()]
+        if lines and lines[0] in ('MIT License', 'The MIT License (MIT)'): lines.pop(0)
+        copyright_lines = [line for line in lines if re.fullmatch(r'(?:Copyright(?:\s*\(c\)|\s*©)?|©)\s+\S.*', line, re.IGNORECASE)]
+        if not copyright_lines or any(line not in copyright_lines and line != 'All rights reserved.' for line in lines): return None
+        found.append({'path': str(path), 'sha256': hashlib.sha256(data).hexdigest()})
+    return found if found else None
+
+def registry_url(url):
+    if not isinstance(url, str): return False
+    parsed = urllib.parse.urlsplit(url)
+    try: port = parsed.port
+    except ValueError: return False
+    return (parsed.scheme == 'https' and parsed.hostname == 'registry.npmjs.org' and
+            port in (None, 443) and not parsed.username and not parsed.password and
+            not parsed.query and not parsed.fragment and parsed.path.startswith('/'))
+
+class RegistryRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not registry_url(newurl): raise ValueError('invalid registry redirect')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+def open_optional_tarball(metadata, digest, name, version):
+    cache = os.environ.get('npm_config_cache')
+    verified_path = None
+    if cache:
+        key = digest.hex()
+        verified_path = Path(cache) / 'verified-optional/sha512' / key
+        npm_path = Path(cache) / '_cacache/content-v2/sha512' / key[:2] / key[2:4] / key[4:]
+        for path in (npm_path, verified_path):
+            if path.is_file(): return path.open('rb'), None
+    print(f'[typescript-quality] fetching optional package {json.dumps(name)}@{json.dumps(version)}', flush=True)
+    return urllib.request.build_opener(RegistryRedirect()).open(metadata['resolved'], timeout=20), verified_path
+
+def optional_manifest(metadata, name, version):
+    if not re.fullmatch(r'(?:@[A-Za-z0-9._~-]+/)?[A-Za-z0-9._~-]+', name) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.+_-]*', version):
+        raise ValueError('invalid optional package identity')
+    url, integrity = metadata.get('resolved'), metadata.get('integrity')
+    if not registry_url(url) or not isinstance(integrity, str) or len(integrity) != 95 or not integrity.startswith('sha512-'):
+        raise ValueError('unsupported optional artifact')
+    try: expected = base64.b64decode(integrity[7:], validate=True)
+    except (binascii.Error, ValueError) as exc: raise ValueError('invalid optional integrity') from exc
+    if len(expected) != 64: raise ValueError('invalid optional integrity')
+    digest = hashlib.sha512()
+    stream, cache_path = open_optional_tarball(metadata, expected, name, version)
+    with stream, tempfile.SpooledTemporaryFile(max_size=4 * 1024 * 1024) as archive:
+        size = 0
+        while chunk := stream.read(1024 * 1024):
+            size += len(chunk)
+            if size > 128 * 1024 * 1024: raise ValueError('optional artifact too large')
+            digest.update(chunk)
+            archive.write(chunk)
+        if not hmac.compare_digest(digest.digest(), expected): raise ValueError('optional artifact integrity mismatch')
+        archive.seek(0)
+        manifest = None
+        expanded = 0
+        with tarfile.open(fileobj=archive, mode='r|gz') as tar:
+            for member in tar:
+                expanded += max(member.size, 0)
+                if expanded > 1024 * 1024 * 1024: raise ValueError('optional artifact expands too large')
+                if member.name not in ('package/package.json', './package/package.json'): continue
+                if manifest is not None or not member.isfile() or member.size > 1024 * 1024:
+                    raise ValueError('invalid optional manifest')
+                extracted = tar.extractfile(member)
+                if extracted is None: raise ValueError('invalid optional manifest')
+                manifest = json.load(extracted)
+        if not isinstance(manifest, dict) or manifest.get('name') != name or manifest.get('version') != version:
+            raise ValueError('invalid optional package identity')
+        if cache_path is not None and (metadata.get('license') is None or metadata['license'] == manifest.get('license')) and license_ok(manifest.get('license'), name, []):
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile(dir=cache_path.parent, prefix='.partial-', delete=False) as destination:
+                    temporary = Path(destination.name)
+                    archive.seek(0)
+                    shutil.copyfileobj(archive, destination)
+                os.replace(temporary, cache_path)
+            finally:
+                if temporary is not None: temporary.unlink(missing_ok=True)
+        return manifest
+
+def licenses(root, exceptions):
+    lock = load(root / 'package-lock.json')
+    packages = lock['packages']
+    if lock.get('lockfileVersion') not in (2, 3) or not isinstance(packages, dict) or not packages: raise ValueError('invalid lockfile')
+    findings = []
+    for path, metadata in packages.items():
+        if not path: continue
+        if not isinstance(metadata, dict) or metadata.get('link'): raise ValueError('unsupported dependency')
+        parts = path.split('node_modules/')
+        if len(parts) < 2 or not parts[-1] or '..' in Path(path).parts: raise ValueError('invalid dependency path')
+        name = metadata.get('name', parts[-1])
+        version = metadata.get('version')
+        if not isinstance(name, str) or not name or not isinstance(version, str) or not version: raise ValueError('invalid dependency identity')
+        manifest_path = root / path / 'package.json'
+        locked_license = metadata.get('license')
+        verification_error = None
+        if manifest_path.exists():
+            manifest_path = manifest_path.resolve(strict=True)
+            if not manifest_path.is_relative_to(root.resolve()): raise ValueError('dependency outside checkout')
+            manifest = load(manifest_path)
+            if manifest.get('name') != name or manifest.get('version') != version: raise ValueError('invalid dependency identity')
+            declared_license = manifest.get('license')
+            if locked_license is not None and locked_license != declared_license: raise ValueError('dependency license mismatch')
+            license = declared_license
+            license_source = 'installed-manifest'
+            license_files = None
+            if license is None or license == '':
+                license_files = verified_mit_license(manifest_path.parent)
+                if license_files:
+                    license = 'MIT'
+                    license_source = 'verified-license-file'
+        elif metadata.get('optional'):
+            license_files = None
+            try:
+                manifest = optional_manifest(metadata, name, version)
+                declared_license = manifest.get('license')
+                license = declared_license
+                license_source = 'integrity-verified-optional-tarball'
+                if locked_license is not None and locked_license != declared_license:
+                    verification_error = 'dependency-license-mismatch'
+            except (OSError, ValueError, TypeError, KeyError, tarfile.TarError, EOFError, http.client.HTTPException, zlib.error):
+                declared_license = None
+                license = locked_license
+                license_source = 'unverified-optional-lock-metadata'
+                verification_error = 'optional-artifact-verification-failed'
+        else:
+            raise ValueError('missing installed dependency')
+        findings.append({'package': name, 'version': version, 'license': license, 'declared_license': declared_license, 'license_source': license_source, 'license_files': license_files, 'verification_error': verification_error, 'allowed': verification_error is None and license_ok(license, name, exceptions)})
+    if not findings: raise ValueError('no dependencies')
+    return findings
+
+def main():
+    mode, root = sys.argv[1], Path(sys.argv[2]).resolve()
+    if mode == 'mutation':
+        if not mutation_ok(load(root / 'reports/mutation/mutation.json'), root): raise ValueError('invalid mutation evidence or threshold')
+        return
+    exceptions = exceptions_for(root)
+    if mode == 'exceptions': return
+    if mode == 'licenses':
+        findings = licenses(root, exceptions)
+        (root / 'target/quality/licenses.json').write_text(json.dumps(findings, indent=2) + '\n')
+        if not all(f['allowed'] for f in findings): raise ValueError('license policy')
+    elif mode == 'security':
+        if not security_ok(load(root / 'target/trivy-fs.json'), exceptions): raise ValueError('vulnerability policy or invalid report')
+    elif mode == 'tests':
+        results = load(root / 'target/quality/vitest-results.json')
+        if not (type(results.get('numTotalTests')) is int and results['numTotalTests'] > 0 and results.get('numPassedTests') == results['numTotalTests'] and integration_ok(results)): raise ValueError('invalid test or integration evidence')
+        lines = load(root / 'coverage/coverage-summary.json')['total']['lines']
+        if not coverage_ok(lines['covered'], lines['total']): raise ValueError('coverage threshold or invalid coverage')
+    else: raise ValueError('unknown policy mode')
+
+if __name__ == '__main__':
+    try: main()
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as e:
+        print(f'TypeScript policy failed: {e}', file=sys.stderr)
+        sys.exit(1)

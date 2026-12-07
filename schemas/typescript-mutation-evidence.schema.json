@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object", "additionalProperties": false,
+  "required": ["schema_version", "success", "source"],
+  "properties": {
+    "schema_version": {"const": 1}, "success": {"type": "boolean"}, "failure": {"type": "string", "minLength": 1},
+    "source": {"type": "object", "required": ["revision", "lockfile_sha256", "toolchain"], "properties": {"revision": {"type": ["string", "null"]}, "revision_scope": {"const": "base"}, "tested_tree": {"const": "unverified-working-tree"}, "lockfile_sha256": {"type": ["string", "null"]}, "toolchain": {"type": ["string", "null"]}}},
+    "mutation": {"type": "object", "required": ["report", "detected", "total", "non_mutable_sources"], "properties": {"report": {"type": "string", "minLength": 1}, "detected": {"type": "integer", "minimum": 0}, "total": {"type": "integer", "minimum": 1}, "non_mutable_sources": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}}}}
+  },
+  "allOf": [
+    {"if": {"properties": {"success": {"const": true}}}, "then": {"required": ["mutation"], "properties": {"source": {"required": ["revision_scope", "tested_tree"], "properties": {"revision": {"type": "string", "pattern": "^[0-9a-f]{40,64}$"}, "lockfile_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "toolchain": {"type": "string", "minLength": 1}}}}}},
+    {"if": {"properties": {"success": {"const": false}}}, "then": {"required": ["failure"]}}
+  ]
+}

@@ -36,7 +36,7 @@ write_exceptions() {
 
 run_checker() {
   GH_CALLS="$TMP/calls" GH_FIXTURES="$TMP/responses" PATH="$TMP:$PATH" \
-    "$SCRIPT" acme/service 7 "$TMP"
+    "$SCRIPT" acme/service 7 "$TMP" "$@"
 }
 
 expect_failure() {
@@ -90,3 +90,14 @@ write_exceptions '[{"approving_owner":"owner"}]'
 write_response reviews '[{"state":"APPROVED","commit_id":"0123456789abcdef0123456789abcdef01234567","user":{"login":"owner"}}]'
 : > "$TMP/calls"
 run_checker
+
+mkdir -p "$TMP/template"
+printf '%s\n' '[{"approving_owner":"owner"}]' > "$TMP/template/.quality-exceptions.json"
+write_response files '[{"filename":"template/.quality-exceptions.json"}]'
+write_response reviews '[]'
+if run_checker template/.quality-exceptions.json >/dev/null 2>&1; then
+  echo 'template exception without owner approval passed' >&2
+  exit 1
+fi
+write_response reviews '[{"state":"APPROVED","commit_id":"0123456789abcdef0123456789abcdef01234567","user":{"login":"owner"}}]'
+run_checker template/.quality-exceptions.json

@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+set -euo pipefail
+mode=quality
+if [[ ${1-} == --mutation ]]; then mode=mutation; shift
+elif [[ ${1-} == --generate ]]; then mode=generate; shift
+fi
+if [[ $mode == generate ]]; then
+  [[ $# == 3 && $3 =~ ^[A-Za-z0-9]+(-[A-Za-z0-9]+)*$ ]] || { echo 'usage: run-typescript-quality --generate <template> <destination> <owner>' >&2; exit 2; }
+  owner=$3
+else
+  [[ $# == 2 ]] || { echo 'usage: run-typescript-quality [--mutation] <service> <evidence-output>' >&2; exit 2; }
+fi
+central=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
+service=$(realpath -e "$1")
+mkdir -p "$(dirname "$2")"
+output=$(realpath -m "$2")
+if [[ -n ${QUALITY_SOURCE_REVISION:-} ]]; then
+  revision=$QUALITY_SOURCE_REVISION
+elif revision=$(git -C "$service" rev-parse --verify HEAD 2>/dev/null); then
+  :
+elif [[ $(git -C "$service" rev-parse --is-inside-work-tree 2>/dev/null) == true ]] &&
+     refs=$(git -C "$service" for-each-ref --count=1 --format='%(refname)') && [[ -z $refs ]]; then
+  revision=none
+else
+  echo 'source revision unavailable' >&2; exit 1
+fi
+[[ $revision == none || $revision =~ ^[0-9a-f]{40,64}$ ]] || { echo 'invalid source revision' >&2; exit 1; }
+host=${DOCKER_HOST:-unix:///var/run/docker.sock}
+[[ $host == unix:///* ]] || { echo 'local Docker socket required' >&2; exit 1; }
+socket=${host#unix://}
+[[ -S $socket ]] || { echo 'Docker socket unavailable' >&2; exit 1; }
+cache=${XDG_CACHE_HOME:-"$HOME/.cache"}/typescript-service-quality/npm
+mkdir -p "$cache"
+cache=$(realpath -e "$cache")
+trivy_cache=${XDG_CACHE_HOME:-"$HOME/.cache"}/typescript-service-quality/trivy
+if [[ $mode == quality ]]; then
+  mkdir -p "$trivy_cache/db"
+  trivy_cache=$(realpath -e "$trivy_cache")
+  touch "$trivy_cache/lock"
+fi
+if [[ $mode == mutation ]]; then
+  printf '%s\n' '{"schema_version":1,"success":false,"failure":"mutation-initialization-failed","source":{"revision":null,"lockfile_sha256":null,"toolchain":null}}' > "$output"
+elif [[ $mode == quality ]]; then
+  printf '%s\n' '{"schema_version":1,"success":false,"failure":"quality-initialization-failed","source":{"revision":null,"lockfile_sha256":null,"toolchain":null},"checks":{},"security":{}}' > "$output"
+fi
+pin="$central/scripts/typescript-quality-tools-image"
+if [[ -f $pin ]]; then
+  image=$(<"$pin")
+  [[ $image =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]] || {
+    echo 'TypeScript quality image pin must be an immutable GHCR digest' >&2
+    exit 1
+  }
+  docker pull "$image"
+else
+  image=local/typescript-quality-tools:node-26.13.0
+  docker buildx build --load --file "$central/Dockerfile.typescript-quality-tools" --tag "$image" "$central"
+fi
+uid=$(id -u)
+gid=$(id -g)
+identity_dir=$(mktemp -d)
+trap 'rm -rf "$identity_dir"' EXIT
+if [[ $uid == 0 ]]; then
+  printf 'root:x:0:%s:Quality:/tmp:/bin/sh\n' "$gid" > "$identity_dir/passwd"
+else
+  printf 'root:x:0:0:root:/root:/bin/sh\nquality:x:%s:%s:Quality:/tmp:/bin/sh\n' "$uid" "$gid" > "$identity_dir/passwd"
+fi
+if [[ $gid == 0 ]]; then
+  printf 'root:x:0:\n' > "$identity_dir/group"
+else
+  printf 'root:x:0:\nquality:x:%s:\n' "$gid" > "$identity_dir/group"
+fi
+chmod 644 "$identity_dir/passwd" "$identity_dir/group"
+if [[ $mode == quality ]]; then
+  base_revision=${QUALITY_BASE_REVISION:-$revision}
+  base_repository=${QUALITY_BASE_REPOSITORY:-$service}
+  base_kind=${QUALITY_BASE_KIND:-service}
+  [[ $base_kind == service || $base_kind == template ]] || { echo 'invalid baseline kind' >&2; exit 1; }
+  mkdir -p "$identity_dir/baseline"
+  if [[ $base_revision != none ]]; then
+    [[ $base_revision =~ ^[0-9a-f]{40,64}$ ]] || { echo 'invalid baseline revision' >&2; exit 1; }
+    [[ $(git -C "$base_repository" rev-parse --verify HEAD 2>/dev/null) == "$base_revision" ]] || {
+      echo 'trusted baseline checkout unavailable' >&2; exit 1;
+    }
+    printf '[typescript-quality] preparing trusted baseline %s\n' "$base_revision"
+    timeout 120s git -C "$base_repository" archive --format=tar "$base_revision" | tar -xf - -C "$identity_dir/baseline"
+  else
+    [[ $(git -C "$base_repository" rev-parse --is-inside-work-tree 2>/dev/null) == true ]] || {
+      echo 'initial baseline repository unavailable' >&2; exit 1;
+    }
+    if [[ $revision == none ]]; then
+      refs=$(git -C "$base_repository" for-each-ref --count=1 --format='%(refname)') || { echo 'initial baseline references unavailable' >&2; exit 1; }
+      [[ -z $refs ]] || {
+        echo 'initial baseline is not an empty repository' >&2; exit 1;
+      }
+    else
+      [[ $(git -C "$base_repository" rev-parse --is-shallow-repository) == false &&
+         $(git -C "$base_repository" rev-list --parents -n 1 "$revision") == "$revision" ]] || {
+        echo 'initial baseline is not a root commit' >&2; exit 1;
+      }
+    fi
+  fi
+  base_directory="$identity_dir/baseline"
+  if [[ $base_kind == template ]]; then base_directory="$base_directory/template"; fi
+  [[ ! -L $base_directory ]] || { echo 'trusted baseline root is a symlink' >&2; exit 1; }
+  mkdir -p "$base_directory"
+fi
+args=(run --rm --user "$uid:$gid" -e HOME=/tmp
+  -v "$identity_dir/passwd:/etc/passwd:ro" -v "$identity_dir/group:/etc/group:ro"
+  -v "$central:$central:ro" -v "$service:$service" -v "$(dirname "$output"):$(dirname "$output")"
+  --workdir "$service")
+if [[ $mode == generate ]]; then
+  docker "${args[@]}" "$image" node generate.mjs quality-check "$owner" "$output"
+  exit
+fi
+args+=(--network host --group-add "$(stat -Lc '%g' "$socket")"
+  -e npm_config_cache=/npm-cache -e "DOCKER_HOST=$host" -e TESTCONTAINERS_HOST_OVERRIDE=127.0.0.1
+  -e "QUALITY_SOURCE_REVISION=$revision" -v "$socket:$socket" -v "$cache:/npm-cache")
+if [[ $mode == quality ]]; then
+  mkdir -p "$identity_dir/trivy"
+  args+=(-e TRIVY_CACHE_DIR=/tmp/trivy-cache -e TRIVY_DB_LOCK=/tmp/trivy-db-lock
+    -v "$identity_dir/trivy:/tmp/trivy-cache" -v "$trivy_cache/db:/tmp/trivy-cache/db"
+    -v "$trivy_cache/lock:/tmp/trivy-db-lock")
+  args+=(-e "QUALITY_BASE_REVISION=$base_revision" -e "QUALITY_BASE_DIRECTORY=$base_directory"
+    -v "$identity_dir/baseline:$identity_dir/baseline")
+fi
+args+=("$image")
+if [[ $mode == mutation ]]; then
+  docker "${args[@]}" "$central/scripts/typescript-mutation-gate" "$service" "$output"
+  exit
+fi
+docker "${args[@]}" "$central/scripts/typescript-quality-gate" "$service" "$output"

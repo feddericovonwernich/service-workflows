@@ -1,0 +1,159 @@
+name: typescript-quality
+
+on:
+  workflow_call:
+    inputs:
+      generate-template:
+        description: Generate a service from the checked-out template before running quality.
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out service
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          path: service
+          persist-credentials: false
+      - name: Select trusted base revision
+        id: base
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
+            base=$PR_BASE_SHA
+          elif base=$(git -C service rev-parse --verify "$GITHUB_SHA^" 2>/dev/null); then
+            :
+          elif [[ $(git -C service rev-parse --is-shallow-repository) == false ]] &&
+               [[ $(git -C service rev-list --parents -n 1 "$GITHUB_SHA") == "$GITHUB_SHA" ]]; then
+            base=none
+          else
+            echo 'trusted base revision unavailable' >&2
+            exit 1
+          fi
+          [[ $base == none || $base =~ ^[0-9a-f]{40,64}$ ]]
+          echo "sha=$base" >> "$GITHUB_OUTPUT"
+      - name: Check out trusted base
+        if: ${{ steps.base.outputs.sha != 'none' }}
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ steps.base.outputs.sha }}
+          path: baseline
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Check out quality gate
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: feddericovonwernich/service-workflows
+          ref: main
+          path: central
+          persist-credentials: false
+      - name: Verify exception approval
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GENERATE_TEMPLATE: ${{ inputs.generate-template }}
+        run: |
+          exception_path=.quality-exceptions.json
+          if [[ $GENERATE_TEMPLATE == true ]]; then exception_path=template/.quality-exceptions.json; fi
+          central/scripts/check-exception-review "$GITHUB_REPOSITORY" "$PR_NUMBER" "$GITHUB_WORKSPACE/service" "$exception_path"
+      - name: Verify selected lockfile
+        env:
+          GENERATE_TEMPLATE: ${{ inputs.generate-template }}
+        run: |
+          if [[ $GENERATE_TEMPLATE == true ]]; then
+            test -f service/template/package-lock.json
+          else
+            test -f service/package-lock.json
+          fi
+      - name: Cache npm downloads
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/typescript-service-quality/npm
+          key: npm-node-26.13.0-${{ runner.os }}-${{ inputs.generate-template && hashFiles('service/template/package-lock.json') || hashFiles('service/package-lock.json') }}
+      - name: Set Trivy database cache date
+        id: trivy-cache-date
+        run: echo "day=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+      - name: Cache Trivy vulnerability database
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/typescript-service-quality/trivy/db
+          key: trivy-db-v2-${{ runner.os }}-${{ steps.trivy-cache-date.outputs.day }}
+          restore-keys: trivy-db-v2-${{ runner.os }}-
+      - name: Select bootstrap or published tools
+        id: tools
+        run: |
+          if [[ -f central/scripts/typescript-quality-tools-image ]]; then
+            echo 'bootstrap=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'bootstrap=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Set up Buildx
+        if: ${{ steps.tools.outputs.bootstrap == 'true' }}
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+      - name: Cache bootstrap quality image
+        if: ${{ steps.tools.outputs.bootstrap == 'true' }}
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        with:
+          context: central
+          file: central/Dockerfile.typescript-quality-tools
+          tags: local/typescript-quality-tools:node-26.13.0
+          load: true
+          cache-from: type=gha,scope=typescript-quality-tools
+          cache-to: type=gha,scope=typescript-quality-tools,mode=max
+      - name: Generate service
+        if: ${{ inputs.generate-template }}
+        env:
+          QUALITY_SOURCE_REVISION: ${{ github.sha }}
+          CALLER_OWNER: ${{ github.repository_owner }}
+        run: |
+          central/scripts/run-typescript-quality --generate "$GITHUB_WORKSPACE/service" "$RUNNER_TEMP/quality-generated/quality-check" "$CALLER_OWNER"
+          echo "QUALITY_SERVICE=$RUNNER_TEMP/quality-generated/quality-check" >> "$GITHUB_ENV"
+      - name: Select checked-out service
+        if: ${{ !inputs.generate-template }}
+        run: echo "QUALITY_SERVICE=$GITHUB_WORKSPACE/service" >> "$GITHUB_ENV"
+      - name: Run central gate
+        env:
+          QUALITY_SOURCE_REVISION: ${{ github.sha }}
+          QUALITY_BASE_REVISION: ${{ steps.base.outputs.sha }}
+          QUALITY_BASE_REPOSITORY: ${{ steps.base.outputs.sha == 'none' && format('{0}/service', github.workspace) || format('{0}/baseline', github.workspace) }}
+          QUALITY_BASE_KIND: ${{ inputs.generate-template && 'template' || 'service' }}
+        run: central/scripts/run-typescript-quality "$QUALITY_SERVICE" "$GITHUB_WORKSPACE/evidence/quality.json"
+      - name: Write missing failure evidence
+        if: ${{ failure() }}
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/evidence"
+          if [[ ! -e "$GITHUB_WORKSPACE/evidence/quality.json" ]]; then
+            printf '%s\n' '{"schema_version":1,"success":false,"failure":"quality-initialization-failed","source":{"revision":null,"lockfile_sha256":null,"toolchain":null},"checks":{},"security":{}}' > "$GITHUB_WORKSPACE/evidence/quality.json"
+          fi
+      - name: Upload quality evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: typescript-quality-evidence
+          path: evidence/quality.json
+          if-no-files-found: error
+      - name: Upload quality reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: typescript-quality-reports
+          path: |
+            service/target/quality/
+            service/target/trivy-fs.json
+            service/coverage/coverage-summary.json
+            ${{ runner.temp }}/quality-generated/quality-check/target/quality/
+            ${{ runner.temp }}/quality-generated/quality-check/target/trivy-fs.json
+            ${{ runner.temp }}/quality-generated/quality-check/coverage/coverage-summary.json
+          if-no-files-found: warn

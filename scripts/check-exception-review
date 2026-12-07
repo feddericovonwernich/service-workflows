@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-  printf 'usage: %s <owner/repository> <pr-number> <service-checkout>\n' "${0##*/}" >&2
+  printf 'usage: %s <owner/repository> <pr-number> <service-checkout> [exception-path]\n' "${0##*/}" >&2
   exit 1
 }
 
@@ -11,10 +11,12 @@ fail() {
   exit 1
 }
 
-[[ $# == 3 ]] || usage
+[[ $# == 3 || $# == 4 ]] || usage
 repository=$1
 pr_number=$2
 checkout=$3
+exception_path=${4:-.quality-exceptions.json}
+[[ $exception_path == .quality-exceptions.json || $exception_path == template/.quality-exceptions.json ]] || usage
 [[ $repository =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || usage
 [[ $pr_number =~ ^[1-9][0-9]*$ && -d $checkout ]] || usage
 command -v gh >/dev/null 2>&1 || fail missing-gh
@@ -26,7 +28,7 @@ printf '%s\n' "$files" | jq -s -e '
   all(.[]; type == "array") and
   all(.[][]; type == "object" and (.filename | type == "string"))
 ' >/dev/null 2>&1 || fail changed-files-data
-printf '%s\n' "$files" | jq -s -e 'any(.[][]; .filename == ".quality-exceptions.json")' >/dev/null 2>&1 || exit 0
+printf '%s\n' "$files" | jq -s -e --arg path "$exception_path" 'any(.[][]; .filename == $path)' >/dev/null 2>&1 || exit 0
 
 owner_json=$(gh api "repos/$repository" 2>/dev/null) || fail repository-api
 owner=$(printf '%s\n' "$owner_json" | jq -er '.owner.login | strings | select(length > 0)' 2>/dev/null) || fail repository-owner
@@ -42,4 +44,4 @@ printf '%s\n' "$reviews" | jq -s -e --arg owner "$owner" --arg head "$head" '
 jq -e --arg owner "$owner" '
   type == "array" and
   all(.[]; type == "object" and (.approving_owner | type == "string" and . == $owner))
-' "$checkout/.quality-exceptions.json" >/dev/null 2>&1 || fail exception-owners
+' "$checkout/$exception_path" >/dev/null 2>&1 || fail exception-owners
