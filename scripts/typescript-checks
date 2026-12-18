@@ -55,34 +55,96 @@ def analyzer(root, cwd, output):
     return status, data
 
 
+INFRASTRUCTURE = ('fastify', 'pg', 'node-pg-migrate', 'amqplib')
+INFRASTRUCTURE_PREFIXES = ('@fastify/', 'pg-', 'amqp-', '@opentelemetry/')
+INNER = ('src/domain/', 'src/application/')
+# Each case the negative fixture must be refused for, and nothing else (its type-only cycle is allowed).
+FIXTURE_BREACHES = {
+    ('src/domain/entity.ts', 'domain-independent'),
+    ('src/domain/typed.ts', 'infrastructure'),
+    ('src/application/chained.ts', 'infrastructure'),
+    ('src/application/migrate.ts', 'infrastructure'),
+    ('src/adapters/loop-a.ts', 'no-circular-dependencies'),
+}
+
+
+def infrastructure(name):
+    return name in INFRASTRUCTURE or name.startswith(INFRASTRUCTURE_PREFIXES)
+
+
+def specifier_package(specifier):
+    if not isinstance(specifier, str) or not specifier or specifier.startswith(('.', '/', '#', 'node:')): return None
+    parts = specifier.split('/')
+    return '/'.join(parts[:2]) if specifier.startswith('@') and len(parts) > 1 else parts[0]
+
+
+def package_name(root, resolved):
+    try:
+        path = (root / resolved).resolve(strict=True)
+    except OSError:
+        return None
+    for directory in path.parents:
+        if directory.name == 'node_modules' or directory.parent == directory: return None
+        manifest = directory / 'package.json'
+        if not manifest.is_file(): continue
+        name = policy.load(manifest).get('name')
+        if isinstance(name, str) and name: return name
+    return None
+
+
+def breaches(root, project):
+    """(source, rule) for every forbidden dependency: analyzer violations, except cycles broken by a
+    type-only import, and domain or application code reaching an infrastructure package directly or
+    through any chain of local modules, by resolved package or by import specifier."""
+    found = set()
+    for violation in project['summary']['violations']:
+        rule = violation.get('rule', {}).get('name', 'unknown')
+        cycle = violation.get('cycle') or []
+        if rule == 'no-circular-dependencies' and any(isinstance(step, dict) and 'type-only' in step.get('dependencyTypes', []) for step in cycle):
+            continue
+        found.add((violation.get('from', ''), rule))
+    local, packages = {}, {}
+    for module in project['modules']:
+        source = module.get('source', '') if isinstance(module, dict) else ''
+        local[source], packages[source] = [], set()
+        for dependency in module.get('dependencies', []):
+            resolved = dependency.get('resolved', '')
+            if resolved.startswith('src/'):
+                local[source].append(resolved)
+                continue
+            names = {specifier_package(dependency.get('module'))}
+            if resolved.startswith('node_modules/'): names.add(package_name(root, resolved))
+            packages[source].update(name for name in names if name and infrastructure(name))
+    for source in local:
+        if not source.startswith(INNER): continue
+        seen, queue = {source}, [source]
+        while queue:
+            current = queue.pop()
+            if packages.get(current):
+                found.add((source, 'infrastructure'))
+                break
+            for following in local.get(current, []):
+                if following not in seen:
+                    seen.add(following)
+                    queue.append(following)
+    return found
+
+
 def architecture(root):
     package = policy.load(root / 'node_modules/dependency-cruiser/package.json')
     declared = policy.load(root / 'package.json').get('devDependencies', {}).get('dependency-cruiser')
     if package.get('name') != 'dependency-cruiser' or package.get('version') != '17.4.3' or declared != '17.4.3':
         raise ValueError('incorrect dependency-cruiser version')
     target = root / 'target/quality'
-    status, project = analyzer(root, root, target / 'architecture-results.json')
-    if status or project['summary']['error'] != 0: raise ValueError('forbidden architecture dependency')
-    for module in project['modules']:
-        source = module.get('source', '')
-        if not source.startswith(('src/domain/', 'src/application/')): continue
-        for dependency in module.get('dependencies', []):
-            resolved = dependency.get('resolved', '')
-            if not resolved.startswith('node_modules/'): continue
-            for directory in (root / resolved).resolve(strict=True).parents:
-                if directory.name == 'node_modules' or directory.parent == directory: break
-                manifest = directory / 'package.json'
-                if not manifest.is_file(): continue
-                name = policy.load(manifest).get('name')
-                if not isinstance(name, str) or not name: continue
-                if name in ('fastify', 'pg', 'amqplib') or name.startswith('@opentelemetry/'):
-                    raise ValueError('forbidden architecture dependency')
-                break
+    _, project = analyzer(root, root, target / 'architecture-results.json')
+    found = breaches(root, project)
+    if found:
+        raise ValueError('forbidden architecture dependency: ' + ', '.join(f'{source} ({rule})' for source, rule in sorted(found)))
     modules = {(root / entry['source']).resolve() for entry in project['modules'] if isinstance(entry, dict) and isinstance(entry.get('source'), str)}
     if not policy.production_sources(root) <= modules: raise ValueError('architecture analyzer omitted production source')
     fixture = central / 'tests/fixtures/typescript-architecture'
-    status, negative = analyzer(root, fixture, target / 'architecture-fixture.json')
-    if negative['summary']['error'] < 1 or not any(v.get('rule', {}).get('name') == 'domain-independent' for v in negative['summary']['violations']):
+    _, negative = analyzer(root, fixture, target / 'architecture-fixture.json')
+    if breaches(fixture, negative) != FIXTURE_BREACHES:
         raise ValueError('architecture analyzer failed negative fixture')
     write_report(root, 'architecture', 'Production dependency boundaries and negative fixture verified', ['target/quality/architecture-results.json', 'target/quality/architecture-fixture.json'])
 
