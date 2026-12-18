@@ -90,6 +90,50 @@ class CentralChecks(unittest.TestCase):
             source.unlink()
 
 
+    def test_type_only_chained_and_unresolved_infrastructure_rejected(self):
+        valid = self.run_check('architecture')
+        self.assertEqual(valid.returncode, 0, valid.stderr)
+        cases = {
+            'domain/typed.ts': "import type { Pool } from 'pg';\nexport type Connection = Pool;\n",
+            'application/typed-adapter.ts': "import type { Config } from '../config.ts';\nexport type Settings = Config;\n",
+            'domain/chained.ts': "import { startTelemetry } from '../telemetry.ts';\nexport const started = startTelemetry;\n",
+            'application/migrate.ts': "import 'node-pg-migrate';\n",
+            'application/swagger.ts': "import '@fastify/swagger';\n",
+        }
+        for name, text in cases.items():
+            with self.subTest(name=name):
+                source = self.root / 'src' / name
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_text(text)
+                result = self.run_check('architecture')
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn('forbidden architecture dependency', result.stderr)
+                self.assertIn(f'src/{name}', result.stderr)
+                source.unlink()
+
+    def test_type_only_cycle_accepted_and_runtime_cycle_rejected(self):
+        application = self.root / 'src/application'
+        application.mkdir(parents=True, exist_ok=True)
+        (application / 'cycle-a.ts').write_text("import type { B } from './cycle-b.ts';\nexport interface A { b?: B }\n")
+        (application / 'cycle-b.ts').write_text("import type { A } from './cycle-a.ts';\nexport interface B { a?: A }\nexport const b = 1;\n")
+        accepted = self.run_check('architecture')
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        (application / 'cycle-b.ts').write_text("import { a } from './cycle-a.ts';\nexport const b = () => a;\n")
+        (application / 'cycle-a.ts').write_text("import { b } from './cycle-b.ts';\nexport const a = () => b;\n")
+        rejected = self.run_check('architecture')
+        self.assertNotEqual(rejected.returncode, 0, rejected.stdout)
+        self.assertIn('no-circular-dependencies', rejected.stderr)
+        for name in ('cycle-a.ts', 'cycle-b.ts'): (application / name).unlink()
+        # A runtime cycle that the analyzer reports only through shorter cycles with type-only edges.
+        hidden = {'a': ('b', 'c'), 'b': ('c', 'a'), 'c': ('a', 'b')}
+        for name, (runtime, typed) in hidden.items():
+            (application / f'hidden-{name}.ts').write_text(
+                f"import {{ {runtime} }} from './hidden-{runtime}.ts';\nimport type {{ {typed.upper()} }} from './hidden-{typed}.ts';\n"
+                f"export interface {name.upper()} {{ tag?: string }}\nexport const {name} = () => 1;\n")
+        hidden_result = self.run_check('architecture')
+        self.assertNotEqual(hidden_result.returncode, 0, hidden_result.stdout)
+        self.assertIn('src/application/hidden-a.ts (no-circular-dependencies)', hidden_result.stderr)
+
     def test_domain_and_application_reject_jsx_and_tsx_entrypoints(self):
         for extension in ('tsx', 'jsx'):
             entry = self.root / 'src' / f'config.{extension}'
