@@ -65,6 +65,7 @@ FIXTURE_BREACHES = {
     ('src/application/chained.ts', 'infrastructure'),
     ('src/application/migrate.ts', 'infrastructure'),
     ('src/adapters/loop-a.ts', 'no-circular-dependencies'),
+    ('src/adapters/hidden-a.ts', 'no-circular-dependencies'),
 }
 
 
@@ -99,18 +100,19 @@ def breaches(root, project):
     found = set()
     for violation in project['summary']['violations']:
         rule = violation.get('rule', {}).get('name', 'unknown')
-        cycle = violation.get('cycle') or []
-        if rule == 'no-circular-dependencies' and any(isinstance(step, dict) and 'type-only' in step.get('dependencyTypes', []) for step in cycle):
-            continue
-        found.add((violation.get('from', ''), rule))
-    local, packages = {}, {}
+        # Cycles are decided below on runtime edges: the analyzer reports only some cycles, and a
+        # runtime cycle can hide behind shorter ones that contain a type-only edge.
+        if rule != 'no-circular-dependencies': found.add((violation.get('from', ''), rule))
+    local, packages, runtime = {}, {}, {}
     for module in project['modules']:
         source = module.get('source', '') if isinstance(module, dict) else ''
+        runtime[source] = set()
         local[source], packages[source] = [], set()
         for dependency in module.get('dependencies', []):
             resolved = dependency.get('resolved', '')
             if resolved.startswith('src/'):
                 local[source].append(resolved)
+                if 'type-only' not in dependency.get('dependencyTypes', []): runtime[source].add(resolved)
                 continue
             names = {specifier_package(dependency.get('module'))}
             if resolved.startswith('node_modules/'): names.add(package_name(root, resolved))
@@ -127,7 +129,41 @@ def breaches(root, project):
                 if following not in seen:
                     seen.add(following)
                     queue.append(following)
+    for component in runtime_cycles(runtime):
+        found.add((min(component), 'no-circular-dependencies'))
     return found
+
+
+def runtime_cycles(graph):
+    """Strongly connected components of the runtime import graph that contain a cycle (Tarjan)."""
+    index, low, stack, on_stack, cycles, counter = {}, {}, [], set(), [], [0]
+    def visit(start):
+        work = [(start, iter(sorted(graph.get(start, ()))))]
+        index[start] = low[start] = counter[0]; counter[0] += 1
+        stack.append(start); on_stack.add(start)
+        while work:
+            node, edges = work[-1]
+            advanced = False
+            for following in edges:
+                if following not in index:
+                    index[following] = low[following] = counter[0]; counter[0] += 1
+                    stack.append(following); on_stack.add(following)
+                    work.append((following, iter(sorted(graph.get(following, ())))))
+                    advanced = True
+                    break
+                if following in on_stack: low[node] = min(low[node], index[following])
+            if advanced: continue
+            work.pop()
+            if work: low[work[-1][0]] = min(low[work[-1][0]], low[node])
+            if low[node] == index[node]:
+                component = []
+                while True:
+                    member = stack.pop(); on_stack.discard(member); component.append(member)
+                    if member == node: break
+                if len(component) > 1 or node in graph.get(node, ()): cycles.append(component)
+    for node in sorted(graph):
+        if node not in index: visit(node)
+    return cycles
 
 
 def architecture(root):

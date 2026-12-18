@@ -123,6 +123,16 @@ class CentralChecks(unittest.TestCase):
         rejected = self.run_check('architecture')
         self.assertNotEqual(rejected.returncode, 0, rejected.stdout)
         self.assertIn('no-circular-dependencies', rejected.stderr)
+        for name in ('cycle-a.ts', 'cycle-b.ts'): (application / name).unlink()
+        # A runtime cycle that the analyzer reports only through shorter cycles with type-only edges.
+        hidden = {'a': ('b', 'c'), 'b': ('c', 'a'), 'c': ('a', 'b')}
+        for name, (runtime, typed) in hidden.items():
+            (application / f'hidden-{name}.ts').write_text(
+                f"import {{ {runtime} }} from './hidden-{runtime}.ts';\nimport type {{ {typed.upper()} }} from './hidden-{typed}.ts';\n"
+                f"export interface {name.upper()} {{ tag?: string }}\nexport const {name} = () => 1;\n")
+        hidden_result = self.run_check('architecture')
+        self.assertNotEqual(hidden_result.returncode, 0, hidden_result.stdout)
+        self.assertIn('src/application/hidden-a.ts (no-circular-dependencies)', hidden_result.stderr)
 
     def test_domain_and_application_reject_jsx_and_tsx_entrypoints(self):
         for extension in ('tsx', 'jsx'):
