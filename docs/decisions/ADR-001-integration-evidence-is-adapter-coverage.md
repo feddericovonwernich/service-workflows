@@ -26,13 +26,15 @@ Measured on the template (main at 6424967): the tests outside `test/unit/` alone
 
 Option 1, with these rules:
 
-- The gate runs Vitest twice: `--dir test/unit` (skipped when there are no tests there) and `--exclude 'test/unit/**'`. Each run keeps its own coverage. The gate merges the blob reports, so total coverage and the list of test results are unchanged.
-- The integration run must report every production file under `src/adapters/` and none at zero, and the sum must be strictly greater than 80%. A service without `src/adapters/` fails.
+- The gate runs Vitest twice from the service root (`--dir .`, so a configured `test.dir` cannot move the selection): the filter `test/unit/` (skipped when there are no tests there), then `--exclude 'test/unit/**'`. Each run keeps its own results and coverage. The gate merges the blob reports, so total coverage and the list of test results are unchanged.
+- The gate checks each pass's own results rather than trusting the selection: the unit pass ran exactly the tests in `test/unit/`, and every test the integration pass ran is outside it and imports Testcontainers in code. Without the last check, fast tests moved to another folder would count as integration evidence.
+- The integration run must report every production file under `src/adapters/`, each with covered lines and no coverage-ignore hint, and the sum must be strictly greater than 80%. A service without `src/adapters/` fails.
 - `integration_ok` and its file-name match are removed.
 
 ## Consequences
 
 - Services must keep adapters in `src/adapters/` and fast tests in `test/unit/`. `QUALITY-POLICY.md` says so.
-- Coverage shows the adapters ran against real PostgreSQL and RabbitMQ, not that each result was asserted. A deliberate cheat that runs adapters without asserting still passes. The template adds a fake-parity rule: every assumption a fake encodes is checked by a container test.
+- The checks show that the adapters ran in tests that import Testcontainers. They do not show that each test started a container, nor that each result was asserted: a deliberate cheat that imports Testcontainers and runs adapters against fakes, or without asserting, still passes. The template's fake-parity rule ties the fakes' SQL and management API assumptions to container tests; review covers the rest.
+- A service that sets Vitest's `include` keeps working: the unit pass selects with a path filter, not `--dir test/unit`, which would resolve `include` against `test/unit/`.
 - The test step costs one more Vitest start and a merge, a few seconds. Container tests still run once.
-- `tests/typescript-policy.py` holds the negative fixture: trivial container coverage is refused while the files exist and total coverage would pass.
+- `tests/typescript-policy.py` holds the negative fixtures for `adapter_coverage` (trivial container coverage, a missing, zero or ignored adapter file) and `test_partition` (unit tests in the integration pass, a missed unit test, fast tests moved out of `test/unit/`, a Testcontainers import only in a comment). These test the checks on hand-written reports. The Vitest selection itself was checked by hand on a copy of the template (with `test.dir: "test"`, with `include`, and with the fast tests copied to `test/fast/`); nothing in CI drives `run_tests` on a fixture service.
