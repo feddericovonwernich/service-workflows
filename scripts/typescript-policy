@@ -291,126 +291,22 @@ def test_files(directory):
     if not directory.is_dir() or directory.is_symlink(): return set()
     return {p.resolve() for p in directory.rglob('*') if p.is_file() and TEST_FILE.search(p.name)}
 
-BACKTICK = chr(96)
+def js_facts(root, paths):
+    """What each JavaScript or TypeScript file imports, read with the service's own TypeScript parser
+    (typescript-imports.mjs): {resolved path: {"imports": [...], "strings": [...]}}."""
+    paths = sorted({Path(p).resolve() for p in paths})
+    if not paths: return {}
+    script = Path(__file__).resolve().parent / 'typescript-imports.mjs'
+    result = subprocess.run(['node', str(script), str(root), *map(str, paths)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+    return {Path(name).resolve(): value for name, value in json.loads(result.stdout).items()}
 
+CONTAINER_MODULE = re.compile(r'testcontainers(?:/.*)?|@testcontainers/.+')
 
-def js_scan(text):
-    """Splits JavaScript or TypeScript source into code and string literals, dropping comments.
+def starts_containers(facts):
+    """Whether a file's facts show a runtime import of Testcontainers: an import declaration with a
+    binding or none, an import() call or require(); type-only imports do not count."""
+    return any(CONTAINER_MODULE.fullmatch(entry['spec']) for entry in facts['imports'])
 
-    Returns (code, strings). In code, each string, template or regular-expression literal is replaced by a
-    placeholder ("\x00<index>\x00" for strings, "\x00r\x00" for a regular expression) and each comment by its
-    newlines, so line numbers stay true. strings holds (value, line) for every string and template literal;
-    a template's ${...} expressions are scanned as code, and their strings are listed too."""
-    out, strings = [], []
-    i, n, line, prev = 0, len(text), 1, ''
-
-    def literal(value, start):
-        strings.append((value, start))
-        return '"\x00%d\x00"' % (len(strings) - 1)
-
-    while i < n:
-        c = text[i]
-        if text.startswith('//', i):
-            end = text.find('\n', i)
-            i = n if end < 0 else end
-            continue
-        if text.startswith('/*', i):
-            end = text.find('*/', i + 2)
-            end = n if end < 0 else end + 2
-            breaks = text.count('\n', i, end)
-            out.append('\n' * breaks)
-            line += breaks
-            i = end
-            continue
-        if c in '"\'':
-            j, value = i + 1, []
-            while j < n and text[j] != c and text[j] != '\n':
-                if text[j] == '\\' and j + 1 < n:
-                    value.append(text[j + 1])
-                    j += 2
-                    continue
-                value.append(text[j])
-                j += 1
-            out.append(literal(''.join(value), line))
-            i, prev = j + 1, '"'
-            continue
-        if c == BACKTICK:
-            j, value, start = i + 1, [], line
-            while j < n and text[j] != BACKTICK:
-                if text[j] == '\\' and j + 1 < n:
-                    value.append(text[j + 1])
-                    j += 2
-                    continue
-                if text.startswith('$' + '{', j):
-                    depth, k = 1, j + 2
-                    while k < n and depth:
-                        if text[k] == '{': depth += 1
-                        elif text[k] == '}': depth -= 1
-                        elif text[k] in '"\'' + BACKTICK:
-                            quote, k = text[k], k + 1
-                            while k < n and text[k] != quote:
-                                k += 2 if text[k] == '\\' else 1
-                        k += 1
-                    inner_code, inner_strings = js_scan(text[j + 2:k - 1])
-                    offset = line + text.count('\n', i, j) - 1
-                    strings.extend((v, l + offset) for v, l in inner_strings)
-                    value.append(' ')
-                    j = k
-                    continue
-                value.append(text[j])
-                j += 1
-            breaks = text.count('\n', i, j)
-            out.append(literal(''.join(value), start) + '\n' * breaks)
-            line += breaks
-            i, prev = j + 1, '"'
-            continue
-        if c == '/' and (prev == '' or prev in '(,=:[!&|?{};+-*%<>~^'):
-            j, in_class = i + 1, False
-            while j < n and text[j] != '\n' and (in_class or text[j] != '/'):
-                if text[j] == '\\':
-                    j += 1
-                elif text[j] == '[':
-                    in_class = True
-                elif text[j] == ']':
-                    in_class = False
-                j += 1
-            out.append('"\x00r\x00"')
-            i, prev = j + 1, '"'
-            continue
-        out.append(c)
-        if c == '\n':
-            line += 1
-        elif not c.isspace():
-            prev = c
-        i += 1
-    return ''.join(out), strings
-
-
-IMPORT_FORMS = re.compile(
-    r'\bimport\s+(?P<clause>[^;"]*?)\s*from\s*"\x00(?P<a>\d+)\x00"'
-    r'|\bimport\s*\(\s*"\x00(?P<b>\d+)\x00"\s*[,)]'
-    r'|\bimport\s*"\x00(?P<c>\d+)\x00"')
-
-
-def js_imports(text):
-    """(specifier, clause, line) for each import declaration and import() call in code; clause is None for
-    a side-effect import or an import() call. Type-only declarations are left out."""
-    code, strings = js_scan(text)
-    found = []
-    for match in IMPORT_FORMS.finditer(code):
-        index = match['a'] or match['b'] or match['c']
-        clause = match['clause']
-        if clause is not None and re.match(r'type\s', clause.strip() + ' ') and not clause.strip().startswith('type,'):
-            continue
-        found.append((strings[int(index)][0], clause, code.count('\n', 0, match.start()) + 1))
-    return found
-
-
-def starts_containers(path):
-    """Whether a test file imports Testcontainers in code: an import declaration or import() call, not a
-    comment, a string or a type-only import."""
-    return any(re.fullmatch(r'testcontainers(?:/.*)?|@testcontainers/.+', spec)
-               for spec, _, _ in js_imports(path.read_text(encoding='utf-8', errors='replace')))
 
 def passed_files(report):
     """Resolved test files with at least one passing assertion, from a Vitest JSON report."""
@@ -433,9 +329,11 @@ def test_partition(root, unit_report, integration_report):
         if not integration: return 'the integration pass ran no passing tests'
         for path in sorted(integration):
             if path.is_relative_to(unit_dir): return f'the integration pass ran a test in test/unit/: {path}'
-            if not starts_containers(path): return f'an integration test does not import Testcontainers: {path}'
+        facts = js_facts(root, integration)
+        for path in sorted(integration):
+            if not starts_containers(facts[path]): return f'an integration test does not import Testcontainers: {path}'
         return None
-    except (OSError, KeyError, TypeError, ValueError, AttributeError) as e: return f'invalid test results: {e}'
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, subprocess.SubprocessError) as e: return f'invalid test results: {e}'
 
 def adapter_coverage(report, root):
     """(covered, total) lines of src/adapters in the coverage report of the integration pass, or None.

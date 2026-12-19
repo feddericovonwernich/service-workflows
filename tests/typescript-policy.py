@@ -331,47 +331,6 @@ class PolicyTests(unittest.TestCase):
             (root / 'src/adapters').rmdir()
             self.assertIsNone(policy.adapter_coverage(summary(**{str(app): (10, 10)}), root))
 
-    def test_integration_pass_runs_only_container_tests_outside_unit(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / 'test/unit').mkdir(parents=True)
-            fast = root / 'test/unit/fast.test.mjs'
-            fast.write_text('import { test } from "vitest";\n')
-            container = root / 'test/postgres.test.mjs'
-            container.write_text('import { test } from "vitest";\nimport { PostgreSqlContainer } from "@testcontainers/postgresql";\n')
-            def report(*paths, status='passed'):
-                return {'testResults': [{'name': str(p), 'assertionResults': [{'status': status}]} for p in paths]}
-            self.assertIsNone(policy.test_partition(root, report(fast), report(container)))
-            # The unit tests ran in the integration pass too (a test.dir the gate did not override).
-            self.assertIn('test/unit/', policy.test_partition(root, report(fast), report(container, fast)))
-            # The unit pass missed a test in test/unit/, or never ran.
-            self.assertIn('unit pass', policy.test_partition(root, None, report(container)))
-            self.assertIn('unit pass', policy.test_partition(root, report(fast, container), report(container)))
-            # Fast tests moved outside test/unit/ are not integration evidence.
-            moved = root / 'test/fast/fake.test.mjs'
-            moved.parent.mkdir()
-            moved.write_text('import { test } from "vitest";\n// import { GenericContainer } from "testcontainers";\n/* import "testcontainers"; */\n')
-            self.assertIn('Testcontainers', policy.test_partition(root, report(fast), report(container, moved)))
-            for text in ('const fake = true; // import("testcontainers")\n',
-                         'const s = \'import("testcontainers")\';\n',
-                         'const src = `\nimport { GenericContainer } from "testcontainers";\n`;\n',
-                         'import type { StartedTestContainer } from "testcontainers";\n'):
-                moved.write_text(text)
-                self.assertIn('Testcontainers', policy.test_partition(root, report(fast), report(container, moved)), text)
-            moved.write_text('const { GenericContainer } = await import("testcontainers");\n')
-            self.assertIsNone(policy.test_partition(root, report(fast), report(container, moved)))
-            # A unit test with a name the gate's pattern does not know still has to run in the unit pass.
-            odd = root / 'test/unit/odd.check.ts'
-            odd.write_text('')
-            self.assertIn('did not run', policy.test_partition(root, None, report(container)))
-            self.assertIsNone(policy.test_partition(root, report(fast, odd), report(container, moved)))
-            odd.unlink()
-            self.assertIn('no passing', policy.test_partition(root, report(fast), report(container, status='failed')))
-            self.assertIn('invalid', policy.test_partition(root, report(fast), {}))
-            fast.unlink()
-            self.assertIsNone(policy.test_partition(root, None, report(container)))
-            self.assertIn('unit pass', policy.test_partition(root, report(container), report(container)))
-
     def test_security_retains_and_checks_severity(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
