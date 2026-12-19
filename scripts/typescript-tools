@@ -62,7 +62,7 @@ def run_tests(root, vitest):
         (root / f'target/quality/vitest-{name}.json').unlink(missing_ok=True)
     # --dir . overrides a test.dir in the service's configuration, so selection is always from the root.
     # typescript-checks then verifies from each pass's own results which files ran where.
-    runs = [('unit', ['test/unit/'])] if policy.test_files(root / 'test/unit') else []
+    runs = [('unit', ['test/unit/'])] if policy.any_files(root / 'test/unit') else []
     runs.append(('integration', ['--exclude', 'test/unit/**']))
     for name, selection in runs:
         print(f'[typescript-tools] tests: {name}', flush=True)
