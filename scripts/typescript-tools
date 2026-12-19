@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
+import http.client
 import importlib.machinery
 import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import socket
 import subprocess
 import sys
 
@@ -49,26 +52,88 @@ def verify_typescript_inputs(root, tsc):
 
 
 COVERAGE = ['--coverage', '--coverage.reporter=json-summary', '--coverage.reporter=text']
+IMAGE = re.compile(r'ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}')
+
+
+class DockerSocket(http.client.HTTPConnection):
+    def __init__(self, path, timeout):
+        super().__init__('localhost', timeout=timeout)
+        self.socket_path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.socket_path)
+
+
+def docker(method, path, body=None, timeout=60):
+    """One Docker Engine API call over the local socket the gate was given; the response body."""
+    host = os.environ.get('DOCKER_HOST', 'unix:///var/run/docker.sock')
+    if not host.startswith('unix:///'): raise ValueError('local Docker socket required')
+    connection = DockerSocket(host[len('unix://'):], timeout)
+    try:
+        connection.request(method, path, body=None if body is None else json.dumps(body), headers={'Content-Type': 'application/json'})
+        response = connection.getresponse()
+        data = response.read()
+        if response.status >= 300: raise ValueError(f'Docker API {method} {path.split("?")[0]} failed: {response.status} {data[:300]!r}')
+        return data
+    finally:
+        connection.close()
+
+
+def demultiplex(data):
+    """The text of a non-TTY container log stream (8-byte frame headers)."""
+    out, offset = bytearray(), 0
+    while offset + 8 <= len(data):
+        size = int.from_bytes(data[offset + 4:offset + 8], 'big')
+        out += data[offset + 8:offset + 8 + size]
+        offset += 8 + size
+    return out.decode('utf-8', 'replace')
+
+
+def run_without_docker(root, vitest, selection, report):
+    """Runs the integration selection again in a container of the pinned quality image with no Docker socket
+    and no network, writing a Vitest JSON report. Every test there is expected to fail; typescript-policy
+    checks that. The exit status is not used: the report is the evidence, and a missing report fails the gate."""
+    image = os.environ.get('QUALITY_TOOLS_IMAGE', '')
+    if not IMAGE.fullmatch(image): raise ValueError('QUALITY_TOOLS_IMAGE must be the pinned quality image digest')
+    report.unlink(missing_ok=True)
+    config = {'Image': image, 'User': f'{os.getuid()}:{os.getgid()}', 'WorkingDir': str(root), 'Env': ['HOME=/tmp', 'CI=true'],
+              'Cmd': [str(vitest), 'run', '--dir', '.', *selection, '--reporter=default', '--reporter=json',
+                      f'--outputFile.json={report.relative_to(root)}'],
+              'Labels': {'service-workflows.quality': 'without-docker'},
+              'HostConfig': {'NetworkMode': 'none', 'Binds': [f'{root}:{root}'], 'CapDrop': ['ALL'], 'SecurityOpt': ['no-new-privileges']}}
+    container = json.loads(docker('POST', '/containers/create', config))['Id']
+    try:
+        docker('POST', f'/containers/{container}/start')
+        json.loads(docker('POST', f'/containers/{container}/wait', timeout=1800))
+        print(demultiplex(docker('GET', f'/containers/{container}/logs?stdout=1&stderr=1', timeout=120)), end='', flush=True)
+    finally:
+        docker('DELETE', f'/containers/{container}?force=1')
 
 
 def run_tests(root, vitest):
     """Runs the fast tests in test/unit and the other (integration) tests separately, each with its own
-    coverage under coverage/<run>/, then merges both into target/quality/vitest-results.json and coverage/."""
+    coverage under coverage/<run>/, then merges both into target/quality/vitest-results.json and coverage/. The integration tests also
+    run once more without Docker (target/quality/vitest-without-docker.json)."""
     blobs = root / 'target/quality/vitest-blobs'
     for path in (blobs, root / 'coverage'):
         if path.is_symlink(): raise ValueError('test output path is a symlink')
         shutil.rmtree(path, ignore_errors=True)
-    for name in ('unit', 'integration'):
+    for name in ('unit', 'integration', 'without-docker'):
         (root / f'target/quality/vitest-{name}.json').unlink(missing_ok=True)
     # --dir . overrides a test.dir in the service's configuration, so selection is always from the root.
     # typescript-checks then verifies from each pass's own results which files ran where.
     runs = [('unit', ['test/unit/', '--passWithNoTests'])] if policy.any_files(root / 'test/unit') else []
-    runs.append(('integration', ['--exclude', 'test/unit/**']))
+    integration = ['--exclude', 'test/unit/**']
+    runs.append(('integration', integration))
     for name, selection in runs:
         print(f'[typescript-tools] tests: {name}', flush=True)
         subprocess.run([str(vitest), 'run', '--dir', '.', *selection, *COVERAGE, f'--coverage.reportsDirectory=coverage/{name}',
                         '--reporter=default', '--reporter=blob', f'--outputFile.blob=target/quality/vitest-blobs/{name}.json',
                         '--reporter=json', f'--outputFile.json=target/quality/vitest-{name}.json'], cwd=root, check=True)
+    print('[typescript-tools] tests: integration without Docker or network (every test must fail)', flush=True)
+    run_without_docker(root, vitest, integration, root / 'target/quality/vitest-without-docker.json')
     print('[typescript-tools] tests: merge', flush=True)
     subprocess.run([str(vitest), 'run', '--merge-reports', 'target/quality/vitest-blobs', *COVERAGE, '--coverage.reportsDirectory=coverage',
                     '--reporter=default', '--reporter=json', '--outputFile.json=target/quality/vitest-results.json'], cwd=root, check=True)

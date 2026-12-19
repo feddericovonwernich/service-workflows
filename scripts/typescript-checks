@@ -38,9 +38,16 @@ def integration(root):
     adapters = policy.adapter_coverage(policy.load(root / 'coverage/integration/coverage-summary.json'), root)
     if adapters is None: raise ValueError('tests outside test/unit must cover every file in src/adapters, over 80% of its lines')
     covered, total = adapters
-    artifacts = ['target/quality/vitest-results.json', 'target/quality/vitest-integration.json', 'coverage/integration/coverage-summary.json']
+    without = root / 'target/quality/vitest-without-docker.json'
+    survivors = policy.docker_dependent(policy.load(root / 'target/quality/vitest-integration.json'),
+                                        policy.load(without) if without.exists() else None)
+    if survivors:
+        shown = '; '.join(survivors[:10]) + (f'; and {len(survivors) - 10} more' if len(survivors) > 10 else '')
+        raise ValueError(f'tests outside test/unit must need the real services; these did not fail without Docker or network: {shown}')
+    artifacts = ['target/quality/vitest-results.json', 'target/quality/vitest-integration.json', 'target/quality/vitest-without-docker.json',
+                 'coverage/integration/coverage-summary.json']
     if unit_report.exists(): artifacts.insert(1, 'target/quality/vitest-unit.json')
-    write_report(root, 'integration', f'Container tests outside test/unit cover {covered} of {total} adapter lines', artifacts)
+    write_report(root, 'integration', f'Container tests outside test/unit cover {covered} of {total} adapter lines, and all fail without Docker', artifacts)
 
 
 def command(args, cwd, output):

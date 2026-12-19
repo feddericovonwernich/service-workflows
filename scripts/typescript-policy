@@ -313,6 +313,28 @@ def passed_files(report):
     if not isinstance(report, dict) or not isinstance(report.get('testResults'), list): raise ValueError('invalid Vitest results')
     return {Path(s['name']).resolve() for s in report['testResults'] if any(a['status'] == 'passed' for a in s['assertionResults'])}
 
+def docker_dependent(integration_report, without_docker_report):
+    """Tests that passed in the integration pass but did not fail when the same selection ran without Docker
+    or network (each as 'file > test'); empty when every one failed. A file that failed to load counts as
+    failed; a test missing from the second run does not."""
+    if not isinstance(without_docker_report, dict) or not isinstance(without_docker_report.get('testResults'), list):
+        return ['the run without Docker produced no Vitest results']
+    other = {Path(s['name']).resolve(): s for s in without_docker_report['testResults']}
+    survivors = []
+    for suite in integration_report['testResults']:
+        path = Path(suite['name']).resolve()
+        again = other.get(path)
+        for test in suite['assertionResults']:
+            if test['status'] != 'passed': continue
+            label = f"{path.name} > {test.get('fullName') or test.get('title')}"
+            if again is None:
+                survivors.append(f'{label} (not run)')
+            elif again.get('status') == 'failed' and not again['assertionResults']:
+                continue
+            elif [a['status'] for a in again['assertionResults'] if a.get('fullName') == test.get('fullName')] != ['failed']:
+                survivors.append(label)
+    return survivors
+
 def test_partition(root, unit_report, integration_report):
     """None when the unit pass ran exactly the tests in test/unit/ and the integration pass ran only tests
     outside test/unit/ that import Testcontainers; otherwise the reason."""
@@ -582,6 +604,9 @@ def main():
         reason = test_partition(root, load(unit) if unit.exists() else None, load(root / 'target/quality/vitest-integration.json'))
         if reason: raise ValueError(f'invalid integration evidence: {reason}')
         if adapter_coverage(load(root / 'coverage/integration/coverage-summary.json'), root) is None: raise ValueError('invalid integration evidence: adapter coverage')
+        without = root / 'target/quality/vitest-without-docker.json'
+        if docker_dependent(load(root / 'target/quality/vitest-integration.json'), load(without) if without.exists() else None):
+            raise ValueError('invalid integration evidence: tests that pass without Docker')
         lines = load(root / 'coverage/coverage-summary.json')['total']['lines']
         if not coverage_ok(lines['covered'], lines['total']): raise ValueError('coverage threshold or invalid coverage')
     else: raise ValueError('unknown policy mode')

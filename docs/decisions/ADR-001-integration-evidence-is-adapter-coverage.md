@@ -31,6 +31,10 @@ Option 1, with these rules:
 - The integration run must report every production file under `src/adapters/`, each with covered lines and no coverage-ignore hint, and the sum must be strictly greater than 80%. A service without `src/adapters/` fails.
 - `integration_ok` and its file-name match are removed.
 
+## Update (2026-12-19)
+
+[ADR-002](ADR-002-container-tests-must-fail-without-docker.md) adds a rerun of the integration tests without Docker or network, in which every one must fail. Tests that import Testcontainers but run against fakes are now refused; the deliberate cases are listed there.
+
 ## Consequences
 
 - Services must keep adapters in `src/adapters/` and fast tests in `test/unit/`. `QUALITY-POLICY.md` says so.

@@ -331,6 +331,28 @@ class PolicyTests(unittest.TestCase):
             (root / 'src/adapters').rmdir()
             self.assertIsNone(policy.adapter_coverage(summary(**{str(app): (10, 10)}), root))
 
+    def test_integration_tests_must_fail_without_docker(self):
+        def report(*suites):
+            return {'testResults': [{'name': name, 'status': status, 'assertionResults': [{'fullName': t, 'status': s} for t, s in tests]}
+                                     for name, status, tests in suites]}
+        ran = report(('/s/test/a.test.mjs', 'passed', [('a one', 'passed'), ('a two', 'passed')]),
+                     ('/s/test/b.test.mjs', 'passed', [('b one', 'passed')]))
+        failed = report(('/s/test/a.test.mjs', 'failed', [('a one', 'failed'), ('a two', 'failed')]),
+                        ('/s/test/b.test.mjs', 'failed', []))
+        self.assertEqual(policy.docker_dependent(ran, failed), [])
+        # One fake test beside a real one in the same file is named; so are skipped and missing tests.
+        self.assertEqual(policy.docker_dependent(ran, report(('/s/test/a.test.mjs', 'failed', [('a one', 'failed'), ('a two', 'passed')]),
+                                                             ('/s/test/b.test.mjs', 'failed', []))), ['a.test.mjs > a two'])
+        self.assertEqual(policy.docker_dependent(ran, report(('/s/test/a.test.mjs', 'passed', [('a one', 'skipped'), ('a two', 'pending')]),
+                                                             ('/s/test/b.test.mjs', 'failed', []))), ['a.test.mjs > a one', 'a.test.mjs > a two'])
+        self.assertEqual(policy.docker_dependent(ran, report(('/s/test/a.test.mjs', 'failed', [('a one', 'failed')]))),
+                         ['a.test.mjs > a two', 'b.test.mjs > b one (not run)'])
+        # A file that loaded but reported no tests did not fail.
+        self.assertEqual(policy.docker_dependent(ran, report(('/s/test/a.test.mjs', 'passed', []), ('/s/test/b.test.mjs', 'failed', []))),
+                         ['a.test.mjs > a one', 'a.test.mjs > a two'])
+        for broken in (None, {}, {'testResults': None}):
+            self.assertEqual(policy.docker_dependent(ran, broken), ['the run without Docker produced no Vitest results'])
+
     def test_security_retains_and_checks_severity(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
