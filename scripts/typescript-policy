@@ -313,6 +313,71 @@ def passed_files(report):
     if not isinstance(report, dict) or not isinstance(report.get('testResults'), list): raise ValueError('invalid Vitest results')
     return {Path(s['name']).resolve() for s in report['testResults'] if any(a['status'] == 'passed' for a in s['assertionResults'])}
 
+NO_DOCKER = 'Could not find a working container runtime strategy'
+
+
+def _recorded(report):
+    if not (isinstance(report, dict) and all(isinstance(report.get(key), list) for key in ('modules', 'tests', 'errors'))):
+        raise ValueError('invalid test record')
+    return report
+
+
+def docker_dependent(with_docker, without_docker, vitest_report):
+    """Tests that passed with Docker but were not stopped by Testcontainers finding no Docker when the same
+    selection ran without it (each as 'file > test'); empty when every one was. Both arguments are records
+    from scripts/typescript-test-reporter.mjs. A test counts as stopped when it did not pass and its own
+    error, or that of the suite or module around it, is Testcontainers' NO_DOCKER error; a module that
+    failed to load with that error stops all its tests, and a run that failed with it before any module
+    (globalSetup) stops all tests. Any other failure (a missing user, a syntax error) does not count."""
+    try:
+        with_docker = _recorded(with_docker)
+    except ValueError:
+        return ['the integration pass produced no test record']
+    # The record must list what Vitest's own report of the integration pass lists, so a reporter that
+    # records fewer tests cannot shrink the check. A file run by several Vitest projects appears once per
+    # project on both sides, so counts are summed.
+    recorded, reported = {}, {}
+    for test in with_docker['tests']:
+        if test['state'] == 'passed':
+            path = Path(test['file']).resolve()
+            recorded[path] = recorded.get(path, 0) + 1
+    try:
+        for suite in vitest_report['testResults']:
+            passed = sum(a['status'] == 'passed' for a in suite['assertionResults'])
+            if passed:
+                path = Path(suite['name']).resolve()
+                reported[path] = reported.get(path, 0) + passed
+    except (TypeError, KeyError):
+        return ['the integration pass produced no Vitest report']
+    if recorded != reported:
+        return ["the integration pass's test record does not match its Vitest report"]
+    try:
+        without_docker = _recorded(without_docker)
+    except ValueError:
+        return ['the run without Docker produced no test record']
+    stopped = lambda errors: any(NO_DOCKER in str(error) for error in errors)
+    if not without_docker['modules'] and stopped(without_docker['errors']): return []
+    where = lambda entry: (Path(entry['file']).resolve(), entry.get('project', ''))
+    failed_to_load = {where(m) for m in without_docker['modules'] if stopped(m['errors'])}
+    loaded = {where(m) for m in without_docker['modules']}
+    listed = {where(t) for t in without_docker['tests']}
+    credited = {}
+    for test in without_docker['tests']:
+        if test['state'] != 'passed' and stopped(test['errors']):
+            key = (*where(test), test['name'])
+            credited[key] = credited.get(key, 0) + 1
+    survivors, seen = [], {}
+    for test in with_docker['tests']:
+        if test['state'] != 'passed': continue
+        module = where(test)
+        key = (*module, test['name'])
+        seen[key] = seen.get(key, 0) + 1
+        if module not in listed and module in failed_to_load: continue
+        if seen[key] > credited.get(key, 0):
+            project = f' [{module[1]}]' if module[1] else ''
+            survivors.append(f"{module[0].name}{project} > {test['name']}" + ('' if module in loaded else ' (not run)'))
+    return survivors
+
 def test_partition(root, unit_report, integration_report):
     """None when the unit pass ran exactly the tests in test/unit/ and the integration pass ran only tests
     outside test/unit/ that import Testcontainers; otherwise the reason."""
@@ -582,6 +647,9 @@ def main():
         reason = test_partition(root, load(unit) if unit.exists() else None, load(root / 'target/quality/vitest-integration.json'))
         if reason: raise ValueError(f'invalid integration evidence: {reason}')
         if adapter_coverage(load(root / 'coverage/integration/coverage-summary.json'), root) is None: raise ValueError('invalid integration evidence: adapter coverage')
+        records = [root / f'target/quality/{name}.json' for name in ('integration-tests', 'without-docker-tests')]
+        if docker_dependent(*(load(path) if path.exists() else None for path in records), load(root / 'target/quality/vitest-integration.json')):
+            raise ValueError('invalid integration evidence: tests that pass without Docker')
         lines = load(root / 'coverage/coverage-summary.json')['total']['lines']
         if not coverage_ok(lines['covered'], lines['total']): raise ValueError('coverage threshold or invalid coverage')
     else: raise ValueError('unknown policy mode')

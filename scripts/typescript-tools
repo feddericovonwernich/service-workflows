@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
+import http.client
 import importlib.machinery
 import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import socket
+import urllib.parse
 import subprocess
 import sys
+import time
 
 central = Path(__file__).resolve().parent.parent
 loader = importlib.machinery.SourceFileLoader('policy', str(central / 'scripts/typescript-policy'))
@@ -49,26 +54,137 @@ def verify_typescript_inputs(root, tsc):
 
 
 COVERAGE = ['--coverage', '--coverage.reporter=json-summary', '--coverage.reporter=text']
+IMAGE = re.compile(r'ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}')
+
+
+class DockerError(ValueError):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+class DockerSocket(http.client.HTTPConnection):
+    def __init__(self, path, timeout):
+        super().__init__('localhost', timeout=timeout)
+        self.socket_path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.socket_path)
+
+
+def docker(method, path, body=None, timeout=60):
+    """One Docker Engine API call over the local socket the gate was given; the response body."""
+    host = os.environ.get('DOCKER_HOST', 'unix:///var/run/docker.sock')
+    if not host.startswith('unix:///'): raise ValueError('local Docker socket required')
+    connection = DockerSocket(host[len('unix://'):], timeout)
+    try:
+        connection.request(method, path, body=None if body is None else json.dumps(body), headers={'Content-Type': 'application/json'})
+        response = connection.getresponse()
+        data = response.read()
+        if response.status >= 300: raise DockerError(response.status, f'Docker API {method} {path.split("?")[0]} failed: {response.status} {data[:300]!r}')
+        return data
+    finally:
+        connection.close()
+
+
+def demultiplex(data):
+    """The text of a non-TTY container log stream (8-byte frame headers)."""
+    out, offset = bytearray(), 0
+    while offset + 8 <= len(data):
+        size = int.from_bytes(data[offset + 4:offset + 8], 'big')
+        out += data[offset + 8:offset + 8 + size]
+        offset += 8 + size
+    return out.decode('utf-8', 'replace')
+
+
+WITHOUT_DOCKER = 'service-workflows.quality=without-docker'
+
+
+def remove(container):
+    """Force-removes a container; one already gone, or being removed by another gate, is fine."""
+    try:
+        docker('DELETE', f'/containers/{container}?force=1')
+    except DockerError as error:
+        if error.status not in (404, 409): raise
+
+
+def run_without_docker(root, vitest, selection, report):
+    """Runs the integration selection again in a container of the pinned quality image with no Docker socket
+    and no network, recording each test with the central reporter. Every test there is expected to fail
+    because Testcontainers finds no Docker; typescript-policy checks that. The exit status is not used: the
+    report is the evidence, and a missing report fails the gate."""
+    image = os.environ.get('QUALITY_TOOLS_IMAGE', '')
+    if not IMAGE.fullmatch(image): raise ValueError('QUALITY_TOOLS_IMAGE must be the pinned quality image digest')
+    identity = os.environ.get('QUALITY_IDENTITY_DIR', '')
+    if not identity.startswith('/'): raise ValueError('QUALITY_IDENTITY_DIR must be the absolute host path of the gate identity files')
+    central = Path(__file__).resolve().parent.parent
+    report.unlink(missing_ok=True)
+    # Runs left by interrupted gates: stopped, and older than any gate's run (the kill deadline is 30
+    # minutes), so another gate on this host is never touched.
+    try:
+        stale = json.loads(docker('GET', '/containers/json?all=1&filters=' + urllib.parse.quote(json.dumps({'label': [WITHOUT_DOCKER], 'status': ['exited', 'created', 'dead']}))))
+        for entry in stale:
+            if time.time() - entry.get('Created', time.time()) > 3600: remove(entry['Id'])
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        print(f'[typescript-tools] could not clean up old runs without Docker: {error}', flush=True)
+    # The image's environment plus the gate's HOME, DOCKER_HOST and TESTCONTAINERS_HOST_OVERRIDE (no CI
+    # variable, as in the integration pass); the socket and the network are what is missing.
+    environment = ['HOME=/tmp', f'QUALITY_TEST_REPORT={report}', f'DOCKER_HOST={os.environ.get("DOCKER_HOST", "unix:///var/run/docker.sock")}']
+    if 'TESTCONTAINERS_HOST_OVERRIDE' in os.environ: environment.append(f'TESTCONTAINERS_HOST_OVERRIDE={os.environ["TESTCONTAINERS_HOST_OVERRIDE"]}')
+    config = {'Image': image, 'User': f'{os.getuid()}:{os.getgid()}', 'WorkingDir': str(root), 'Env': environment,
+              'Cmd': ['timeout', '-s', 'KILL', '1800', str(vitest), 'run', '--dir', '.', *selection, '--bail=0', '--reporter=default',
+                      f'--reporter={central / "scripts/typescript-test-reporter.mjs"}'],
+              'Labels': {WITHOUT_DOCKER.split('=')[0]: WITHOUT_DOCKER.split('=')[1]},
+              'HostConfig': {'NetworkMode': 'none', 'CapDrop': ['ALL'], 'SecurityOpt': ['no-new-privileges'],
+                             'Binds': [f'{root}:{root}', f'{central}:{central}:ro', f'{identity}/passwd:/etc/passwd:ro', f'{identity}/group:/etc/group:ro']}}
+    container = json.loads(docker('POST', '/containers/create', config))['Id']
+    failed = True
+    try:
+        docker('POST', f'/containers/{container}/start')
+        json.loads(docker('POST', f'/containers/{container}/wait', timeout=1900))
+        try:
+            print(demultiplex(docker('GET', f'/containers/{container}/logs?stdout=1&stderr=1&tail=300', timeout=120)), end='', flush=True)
+        except (OSError, ValueError, http.client.HTTPException) as error:
+            print(f'[typescript-tools] logs of the run without Docker unavailable: {error}', flush=True)
+        failed = False
+    finally:
+        try:
+            remove(container)
+        except (OSError, ValueError, http.client.HTTPException):
+            if not failed: raise
 
 
 def run_tests(root, vitest):
     """Runs the fast tests in test/unit and the other (integration) tests separately, each with its own
-    coverage under coverage/<run>/, then merges both into target/quality/vitest-results.json and coverage/."""
+    coverage under coverage/<run>/, then merges both into target/quality/vitest-results.json and coverage/. The integration tests also
+    run once more without Docker; both runs are recorded test by test in target/quality/integration-tests.json
+    and without-docker-tests.json."""
     blobs = root / 'target/quality/vitest-blobs'
     for path in (blobs, root / 'coverage'):
         if path.is_symlink(): raise ValueError('test output path is a symlink')
         shutil.rmtree(path, ignore_errors=True)
     for name in ('unit', 'integration'):
         (root / f'target/quality/vitest-{name}.json').unlink(missing_ok=True)
+    for name in ('integration-tests', 'without-docker-tests'):
+        (root / f'target/quality/{name}.json').unlink(missing_ok=True)
+    reporter = Path(__file__).resolve().parent / 'typescript-test-reporter.mjs'
     # --dir . overrides a test.dir in the service's configuration, so selection is always from the root.
     # typescript-checks then verifies from each pass's own results which files ran where.
     runs = [('unit', ['test/unit/', '--passWithNoTests'])] if policy.any_files(root / 'test/unit') else []
-    runs.append(('integration', ['--exclude', 'test/unit/**']))
+    integration = ['--exclude', 'test/unit/**']
+    runs.append(('integration', integration))
     for name, selection in runs:
         print(f'[typescript-tools] tests: {name}', flush=True)
+        # The integration pass also records each test with the reporter the run without Docker uses.
+        recorded = [f'--reporter={reporter}'] if name == 'integration' else []
         subprocess.run([str(vitest), 'run', '--dir', '.', *selection, *COVERAGE, f'--coverage.reportsDirectory=coverage/{name}',
                         '--reporter=default', '--reporter=blob', f'--outputFile.blob=target/quality/vitest-blobs/{name}.json',
-                        '--reporter=json', f'--outputFile.json=target/quality/vitest-{name}.json'], cwd=root, check=True)
+                        '--reporter=json', f'--outputFile.json=target/quality/vitest-{name}.json', *recorded], cwd=root, check=True,
+                       env=dict(os.environ, QUALITY_TEST_REPORT=str(root / 'target/quality/integration-tests.json')))
+    print('[typescript-tools] tests: integration without Docker or network (Testcontainers must stop every test)', flush=True)
+    run_without_docker(root, vitest, integration, root / 'target/quality/without-docker-tests.json')
     print('[typescript-tools] tests: merge', flush=True)
     subprocess.run([str(vitest), 'run', '--merge-reports', 'target/quality/vitest-blobs', *COVERAGE, '--coverage.reportsDirectory=coverage',
                     '--reporter=default', '--reporter=json', '--outputFile.json=target/quality/vitest-results.json'], cwd=root, check=True)

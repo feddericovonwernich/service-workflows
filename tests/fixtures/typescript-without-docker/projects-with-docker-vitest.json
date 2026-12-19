@@ -1,0 +1,89 @@
+{
+  "numPassedTests": 10,
+  "testResults": [
+    {
+      "name": "/service/test/c-toplevel.test.mjs",
+      "status": "passed",
+      "assertionResults": [
+        {
+          "fullName": "real",
+          "status": "passed"
+        }
+      ]
+    },
+    {
+      "name": "/service/test/d-skipif.test.mjs",
+      "status": "passed",
+      "assertionResults": [
+        {
+          "fullName": "real",
+          "status": "passed"
+        },
+        {
+          "fullName": "skipped on purpose",
+          "status": "skipped"
+        },
+        {
+          "fullName": "dup",
+          "status": "passed"
+        },
+        {
+          "fullName": "dup",
+          "status": "passed"
+        }
+      ]
+    },
+    {
+      "name": "/service/test/f-wrapped.test.mjs",
+      "status": "passed",
+      "assertionResults": [
+        {
+          "fullName": "wrapped",
+          "status": "passed"
+        }
+      ]
+    },
+    {
+      "name": "/service/test/c-toplevel.test.mjs",
+      "status": "passed",
+      "assertionResults": [
+        {
+          "fullName": "real",
+          "status": "passed"
+        }
+      ]
+    },
+    {
+      "name": "/service/test/d-skipif.test.mjs",
+      "status": "passed",
+      "assertionResults": [
+        {
+          "fullName": "real",
+          "status": "passed"
+        },
+        {
+          "fullName": "skipped on purpose",
+          "status": "skipped"
+        },
+        {
+          "fullName": "dup",
+          "status": "passed"
+        },
+        {
+          "fullName": "dup",
+          "status": "passed"
+        }
+      ]
+    },
+    {
+      "name": "/service/test/f-wrapped.test.mjs",
+      "status": "passed",
+      "assertionResults": [
+        {
+          "fullName": "wrapped",
+          "status": "passed"
+        }
+      ]
+    }
+  ]
+}
