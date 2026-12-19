@@ -25,13 +25,16 @@ def write_report(root, name, summary, artifacts):
 def integration(root):
     report = policy.load(root / 'target/quality/vitest-results.json')
     if not (report.get('success') is True and type(report.get('numTotalTests')) is int and report['numTotalTests'] > 0 and
-            report.get('numPassedTests') == report['numTotalTests'] and policy.integration_ok(report)):
-        raise ValueError('missing passing PostgreSQL or RabbitMQ tests')
+            report.get('numPassedTests') == report['numTotalTests']):
+        raise ValueError('missing passing tests')
     suites = report['testResults']
     found = {Path(s['name']).resolve() for s in suites if any(a['status'] == 'passed' for a in s['assertionResults'])}
     expected = {p.resolve() for p in (root / 'test').rglob('*') if p.is_file() and 'fixtures' not in p.relative_to(root / 'test').parts and re.search(r'\.(test|spec)\.[cm]?[jt]sx?$', p.name)}
     if not expected or not expected <= found: raise ValueError('missing test files in Vitest results')
-    write_report(root, 'integration', 'Vitest reported passing tests in PostgreSQL- and RabbitMQ-named suites', ['target/quality/vitest-results.json'])
+    adapters = policy.adapter_coverage(policy.load(root / 'coverage/integration/coverage-summary.json'), root)
+    if adapters is None: raise ValueError('tests outside test/unit must cover every file in src/adapters, over 80% of its lines')
+    covered, total = adapters
+    write_report(root, 'integration', f'Tests outside test/unit cover {covered} of {total} adapter lines', ['target/quality/vitest-results.json', 'coverage/integration/coverage-summary.json'])
 
 
 def command(args, cwd, output):

@@ -279,11 +279,29 @@ def mutation_ok(report, root, nonmutable_evidence=None):
         return passed
     except (OSError, KeyError, TypeError, ValueError, AttributeError, subprocess.SubprocessError): return False
 
-def integration_ok(report):
+def adapter_coverage(report, root):
+    """(covered, total) lines of src/adapters in the coverage report of the tests outside test/unit, or None.
+    Every adapter file must be reported and none may be left at zero, so trivial container tests fail even
+    when the fast unit tests cover everything."""
     try:
-        suites = report['testResults']
-        return all(any(needle in s['name'].lower() and any(a['status'] == 'passed' for a in s['assertionResults']) for s in suites) for needle in ('postgres', 'rabbitmq'))
-    except (KeyError, TypeError, AttributeError): return False
+        adapters = (root / 'src/adapters').resolve(strict=True)
+        expected = {path for path in production_sources(root) if path.is_relative_to(adapters)}
+        if not expected: return None
+        files = {}
+        for name, data in report.items():
+            if name == 'total': continue
+            path = Path(name).resolve(strict=True)
+            if not path.is_relative_to(adapters): continue
+            if path in files: return None
+            files[path] = data['lines']
+        if set(files) != expected: return None
+        covered = total = 0
+        for lines in files.values():
+            if type(lines['covered']) is not int or type(lines['total']) is not int or not 0 <= lines['covered'] <= lines['total']: return None
+            if lines['total'] and not lines['covered']: return None
+            covered, total = covered + lines['covered'], total + lines['total']
+        return (covered, total) if coverage_ok(covered, total) else None
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, subprocess.SubprocessError): return None
 
 def security_ok(report, exceptions, root):
     try:
@@ -502,7 +520,8 @@ def main():
         if not security_ok(load(root / 'target/trivy-fs.json'), exceptions, root): raise ValueError('vulnerability policy or invalid report')
     elif mode == 'tests':
         results = load(root / 'target/quality/vitest-results.json')
-        if not (type(results.get('numTotalTests')) is int and results['numTotalTests'] > 0 and results.get('numPassedTests') == results['numTotalTests'] and integration_ok(results)): raise ValueError('invalid test or integration evidence')
+        if not (type(results.get('numTotalTests')) is int and results['numTotalTests'] > 0 and results.get('numPassedTests') == results['numTotalTests']): raise ValueError('invalid test evidence')
+        if adapter_coverage(load(root / 'coverage/integration/coverage-summary.json'), root) is None: raise ValueError('invalid integration evidence: adapter coverage')
         lines = load(root / 'coverage/coverage-summary.json')['total']['lines']
         if not coverage_ok(lines['covered'], lines['total']): raise ValueError('coverage threshold or invalid coverage')
     else: raise ValueError('unknown policy mode')

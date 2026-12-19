@@ -42,8 +42,7 @@ Each JSON report must be an object with `status: "passed"`, a non-empty `summary
 
 For TypeScript, the central gate generates Protobuf and invokes pinned Prettier, ESLint, TypeScript and Vitest binaries directly, verifies the actual test results, runs dependency-cruiser with centrally owned rules (type-only imports included) and a negative fixture, refuses domain or application code that reaches an infrastructure package (`fastify`, `@fastify/*`, `pg`, `pg-*`, `node-pg-migrate`, `amqplib`, `amqp-*`, `@opentelemetry/*`) directly or through local modules, by resolved package or import specifier, and accepts only cycles broken by a type-only import, and invokes Buf and oasdiff itself. Manual mutation invokes pinned Stryker directly. The service supplies its application and protocol sources; the central gate does not rely on package check scripts or pre-scripts.
 
-TypeScript contract compatibility uses the trusted pull-request base commit, the previous commit for push or dispatch, and committed HEAD for local hooks. The gate builds an isolated base checkout from its lockfile to generate the old OpenAPI document and compares the base Protobuf source; changing fixtures in the proposed revision does not change that baseline. An unavailable or partially initialized base fails closed; a demonstrably empty base is reported as initial. This requires the trusted base to remain buildable and its locked packages available. Passing tests in PostgreSQL- or RabbitMQ-named suites is reported as such, not as independent proof of integration behavior.
-
+TypeScript contract compatibility uses the trusted pull-request base commit, the previous commit for push or dispatch, and committed HEAD for local hooks. The gate builds an isolated base checkout from its lockfile to generate the old OpenAPI document and compares the base Protobuf source; changing fixtures in the proposed revision does not change that baseline. An unavailable or partially initialized base fails closed; a demonstrably empty base is reported as initial. This requires the trusted base to remain buildable and its locked packages available.
 ## GitHub Action pins
 
 Workflow YAML must use these full commit SHAs, never a tag or branch. The parenthesized tag is informational and the linked tag is the primary source for the pin.
@@ -79,6 +78,13 @@ Compiler artifacts can contain service code and build-time values. Anyone able t
 - Hexagonal/DDD dependency-boundary analysis; violations and analyzer failures fail the gate.
 - Dependency advisory and image scans; HIGH/CRITICAL findings fail, lower severities are reported.
 - SBOM and machine-readable evidence keyed by source revision and, for images, image digest.
+
+TypeScript tests run in two Vitest passes over the service's own configuration. Fast tests in `test/unit/` run first, if there are any. Every other test file runs second; these are the integration tests that use real PostgreSQL and RabbitMQ through Testcontainers. Each pass writes its own coverage under `coverage/unit/` and `coverage/integration/`, and the gate merges both into `target/quality/vitest-results.json` and `coverage/`.
+
+- **Total line coverage** comes from the merged run and must be strictly greater than 80%, as before.
+- **Integration evidence** is the coverage of `src/adapters/**` from the integration pass alone. Every adapter file must be reported, none may have zero covered lines, and adapter line coverage must be strictly greater than 80%. A service must therefore keep its adapters in `src/adapters/` and its fast tests in `test/unit/`.
+
+This is measured because fast tests with fakes can cover every line on their own. Container tests cut down to trivial assertions would leave the total threshold green. Coverage shows the adapters ran against real services, not that each result was asserted; the template's fake-parity rule and review cover that ([ADR-001](decisions/ADR-001-integration-evidence-is-adapter-coverage.md)).
 
 The TypeScript manual mutation gate independently inventories mutations for every production source, rejects omitted or ignored mutants, and counts duplicate-equivalent mutants separately. Its threshold remains at least 80%. The mutation job stops after 30 minutes: the template's full run takes about 8 (typescript-service-template run 50470194101), and a run that hangs or regresses should fail within half an hour, not run to GitHub's 6-hour default.
 

@@ -4,6 +4,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 
@@ -47,6 +49,30 @@ def verify_typescript_inputs(root, tsc):
         raise ValueError('TypeScript configuration omits production source')
 
 
+COVERAGE = ['--coverage', '--coverage.reporter=json-summary', '--coverage.reporter=text']
+
+
+def run_tests(root, vitest):
+    """Runs the fast tests in test/unit and the other (integration) tests separately, each with its own
+    coverage under coverage/<run>/, then merges both into target/quality/vitest-results.json and coverage/."""
+    blobs = root / 'target/quality/vitest-blobs'
+    for path in (blobs, root / 'coverage'):
+        if path.is_symlink(): raise ValueError('test output path is a symlink')
+        shutil.rmtree(path, ignore_errors=True)
+    unit = root / 'test/unit'
+    runs = []
+    if unit.is_dir() and not unit.is_symlink() and any(re.search(r'\.(test|spec)\.[cm]?[jt]sx?$', p.name) for p in unit.rglob('*')):
+        runs.append(('unit', ['--dir', 'test/unit']))
+    runs.append(('integration', ['--exclude', 'test/unit/**']))
+    for name, selection in runs:
+        print(f'[typescript-tools] tests: {name}', flush=True)
+        subprocess.run([str(vitest), 'run', *selection, *COVERAGE, f'--coverage.reportsDirectory=coverage/{name}',
+                        '--reporter=default', '--reporter=blob', f'--outputFile.blob=target/quality/vitest-blobs/{name}.json'], cwd=root, check=True)
+    print('[typescript-tools] tests: merge', flush=True)
+    subprocess.run([str(vitest), 'run', '--merge-reports', 'target/quality/vitest-blobs', *COVERAGE, '--coverage.reportsDirectory=coverage',
+                    '--reporter=default', '--reporter=json', '--outputFile.json=target/quality/vitest-results.json'], cwd=root, check=True)
+
+
 def main():
     if len(sys.argv) != 3: raise ValueError('usage: typescript-tools <command> <service>')
     mode = sys.argv[1]
@@ -69,7 +95,8 @@ def main():
         command += ['--noEmit'] if mode == 'typecheck' else ['--noEmit', 'false', '--emitDeclarationOnly', 'false', '--noEmitOnError', 'true']
     elif mode == 'tests':
         require_tools(root, 'vitest', '@vitest/coverage-v8')
-        command = [str(binary / 'vitest'), 'run', '--coverage']
+        run_tests(root, binary / 'vitest')
+        return
     elif mode == 'mutation':
         require_tools(root, '@stryker-mutator/core', '@stryker-mutator/vitest-runner', 'vitest')
         command = [str(binary / 'stryker'), 'run']
