@@ -24,4 +24,6 @@ branch=${branch,,}
 slug=$(printf '%s' "$branch" | sed -E 's/[^a-z0-9_.-]+/-/g; s/^-+//; s/-+$//')
 slug=${slug:0:50}
 [[ -n $slug ]] || usage
-printf 'branch-%s-%s\nsha-%s\n' "$slug" "$sha" "$sha"
+# A dispatch never writes sha-<sha>: that tag belongs to main, and a branch at
+# main's commit would otherwise repoint it to an unreviewed rebuild.
+printf 'branch-%s-%s\n' "$slug" "$sha"
