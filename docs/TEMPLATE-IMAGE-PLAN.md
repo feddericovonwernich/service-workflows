@@ -24,7 +24,7 @@
 - [ ] In `service-workflows`, extend the reusable TypeScript quality and shared publisher inputs to select either repository root or the checked-in `template/` application; reject unsupported paths. Keep trusted-base source selection and exception review aligned with the selected directory. Rust's direct application uses its root.
 - [ ] Extend `publish-image.yml` and `tests/publish-image.sh` for direct-template callers without changing the existing service callers or the trusted event, source SHA, and branch-tag rules.
 - [ ] Reuse the dependency-backed image smoke test for the built image and the GHCR-pulled immutable candidate. Preserve scans and SBOM/source evidence, and expose registry credentials only to the publication job.
-- [ ] Promote `main`/SHA or branch/SHA tags only after the published digest passes readiness; failed pull or health must fail closed without tag promotion. Preserve evidence that identifies the exact verified digest.
+- [ ] Promote `main` and `sha-<full-sha>` (main push) or `branch-<slug>-<full-sha>` (dispatch) only after the published digest passes readiness; failed pull or health must fail closed without tag promotion. Preserve evidence that identifies the exact verified digest.
 - [ ] Run focused publisher/tag, exception, architecture, baseline, and security tests; validate all changed workflows with actionlint, ShellCheck, and zizmor. Exercise success and failed-health/no-promotion cases.
 
 ## 4. Rollout and verification

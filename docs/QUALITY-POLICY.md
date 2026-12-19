@@ -108,7 +108,7 @@ Configure the external GitHub `main` ruleset to require exactly these stable che
 - Publisher callers grant `contents: read`, `pull-requests: read`, and `packages: write`: both nested quality workflows request the read-only PR permission even though publication is limited to push and dispatch events. Only the final publisher job uses package-write access. Verify nested permissions with a real GitHub run before relying on publication.
 - Only the final image publication job receives `packages: write`.
 - Main image tags: `main`, `sha-<full-sha>`.
-- Selected-branch dispatch tags: `branch-<slug>-<full-sha>` only; never publish `main` or `sha-<full-sha>` from a dispatch. `sha-<full-sha>` names the reviewed `main` image, and a branch dispatched at `main`'s commit would otherwise repoint it to a rebuild (rebuilds are not byte-reproducible).
+- Selected-branch dispatch tags: `branch-<slug>-<full-sha>` only; never publish `main` or `sha-<full-sha>` from a dispatch. `sha-<full-sha>` is written only by `main` pushes. A rerun of a `main` push rebuilds the same reviewed commit and repoints it; a branch dispatched at `main`'s commit would otherwise repoint it to an unreviewed rebuild (rebuilds are not byte-reproducible). Decision: typescript-service-template ADR-007.
 - Branch slug: lowercase; replace runs outside `[a-z0-9_.-]` with `-`; trim hyphens; truncate to 50 characters.
 - Branch-dispatch artifacts are unreviewed development builds, not releases.
 
