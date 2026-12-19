@@ -101,6 +101,7 @@ Configure the external GitHub `main` ruleset to require exactly these stable che
 - `central-ci / shell`
 - `central-ci / quality-gate`
 - `central-ci / workflow-security`
+- `central-ci / typescript-suites`
 
 ## Workflow permissions and publication
 
@@ -114,10 +115,10 @@ Configure the external GitHub `main` ruleset to require exactly these stable che
 
 ## Governance
 
-As of 2026-12-01, repository ruleset `28484672` (`Protect main with central CI`) is active for `refs/heads/main`. It requires PRs and the three checks listed under “Required central status checks,” has zero required approvals and no bypass actors, and blocks non-fast-forward updates; strict up-to-date checks are disabled. GitHub's ruleset and branch-rules APIs confirmed the live configuration.
+As of 2026-12-01, repository ruleset `28484672` (`Protect main with central CI`) is active for `refs/heads/main`. It requires PRs and the checks listed under “Required central status checks” (`typescript-suites` added 2026-12-18, #28), has zero required approvals and no bypass actors, and blocks non-fast-forward updates; strict up-to-date checks are disabled. GitHub's ruleset and branch-rules APIs confirmed the live configuration.
 
 Central self-checks remain mutable alongside workflow code; this residual risk is accepted. CI includes static workflow/security analysis and fixture tests. `bash tests/quality-gate.sh` passed with test-tool shims and the real evidence schema; this verifies gate behavior, not a GitHub Actions workflow run. A real caller-fixture workflow run is deferred until `rust-service-template` contains a service caller.
 
 ## Central CI
 
-Central CI syntax-checks and ShellChecks the gate and every shell fixture; it runs each root fixture test, validates the evidence schema, and runs pinned actionlint and zizmor. The reusable quality workflow checks out caller and central repositories separately, runs the central gate, uploads its evidence, and checks exception approval only for caller pull requests that change `.quality-exceptions.json`. The reusable publisher derives the caller event, ref, and SHA from GitHub context, accepts only `push` to `main` or `workflow_dispatch` on a branch, reruns quality, builds against temporary PostgreSQL and RabbitMQ dependencies, checks `/health/ready`, verifies the OCI archive checksum and loaded digest before publishing, retains full image Trivy findings and the SBOM, queries the published GHCR manifest digest, then validates evidence containing that digest and the SBOM artifact reference.
+Central CI syntax-checks and ShellChecks the gate and every shell fixture; it runs each root fixture test, and in `typescript-suites` generates a service from `typescript-service-template` `main`, installs and builds it in the pinned tools image, and runs `tests/typescript-central-checks.py`, `tests/typescript-tools-real.py` and `tests/typescript-userinfo.py` against it, so a TypeScript template change that breaks these suites also fails here; validates the evidence schema, and runs pinned actionlint and zizmor. The reusable quality workflow checks out caller and central repositories separately, runs the central gate, uploads its evidence, and checks exception approval only for caller pull requests that change `.quality-exceptions.json`. The reusable publisher derives the caller event, ref, and SHA from GitHub context, accepts only `push` to `main` or `workflow_dispatch` on a branch, reruns quality, builds against temporary PostgreSQL and RabbitMQ dependencies, checks `/health/ready`, verifies the OCI archive checksum and loaded digest before publishing, retains full image Trivy findings and the SBOM, queries the published GHCR manifest digest, then validates evidence containing that digest and the SBOM artifact reference.

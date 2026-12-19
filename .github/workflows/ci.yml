@@ -71,6 +71,44 @@ jobs:
           docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
             -v "$PWD:/work" -w /work "$(<scripts/typescript-quality-tools-image)" \
             sh -ec 'python3 tests/typescript-policy.py && python3 tests/typescript-central-unit.py'
+  typescript-suites:
+    name: typescript-suites
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Check out the TypeScript template
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: feddericovonwernich/typescript-service-template
+          ref: main
+          path: typescript-template
+          persist-credentials: false
+      - name: Generate, install and build a TypeScript service
+        shell: bash
+        run: |
+          set -euo pipefail
+          image=$(<scripts/typescript-quality-tools-image)
+          mkdir -m 0777 "$RUNNER_TEMP/generated"
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "$GITHUB_WORKSPACE/typescript-template:/template:ro" -v "$RUNNER_TEMP/generated:/generated" \
+            "$image" node /template/generate.mjs quality-check example /generated/service
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$RUNNER_TEMP/generated/service:/service" -w /service \
+            "$image" sh -ec 'pnpm install --frozen-lockfile --ignore-scripts && ./node_modules/.bin/tsc -p tsconfig.json'
+      - name: Run central check and real tool suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 \
+            -e TYPESCRIPT_CHECKS_TEST_SERVICE=/service -v "$RUNNER_TEMP/generated/service:/service:ro" \
+            -v "$GITHUB_WORKSPACE:/work:ro" -w /work "$(<scripts/typescript-quality-tools-image)" \
+            sh -ec 'python3 tests/typescript-central-checks.py && python3 tests/typescript-tools-real.py'
+      - name: Run container user suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          TYPESCRIPT_TEST_IMAGE=$(<scripts/typescript-quality-tools-image) python3 tests/typescript-userinfo.py
   buildkit-smoke:
     name: buildkit-smoke
     runs-on: ubuntu-latest
