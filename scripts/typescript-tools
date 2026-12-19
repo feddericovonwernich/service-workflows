@@ -123,13 +123,12 @@ def run_without_docker(root, vitest, selection, report):
     report.unlink(missing_ok=True)
     # Runs left by interrupted gates: stopped, and older than any gate's run (the kill deadline is 30
     # minutes), so another gate on this host is never touched.
-    stale = json.loads(docker('GET', '/containers/json?all=1&filters=' + urllib.parse.quote(json.dumps({'label': [WITHOUT_DOCKER], 'status': ['exited', 'created', 'dead']}))))
-    for entry in stale:
-        if time.time() - entry.get('Created', time.time()) > 3600:
-            try:
-                remove(entry['Id'])
-            except (OSError, ValueError, http.client.HTTPException) as error:
-                print(f'[typescript-tools] could not remove an old run without Docker: {error}', flush=True)
+    try:
+        stale = json.loads(docker('GET', '/containers/json?all=1&filters=' + urllib.parse.quote(json.dumps({'label': [WITHOUT_DOCKER], 'status': ['exited', 'created', 'dead']}))))
+        for entry in stale:
+            if time.time() - entry.get('Created', time.time()) > 3600: remove(entry['Id'])
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        print(f'[typescript-tools] could not clean up old runs without Docker: {error}', flush=True)
     # The image's environment plus the gate's HOME, DOCKER_HOST and TESTCONTAINERS_HOST_OVERRIDE (no CI
     # variable, as in the integration pass); the socket and the network are what is missing.
     environment = ['HOME=/tmp', f'QUALITY_TEST_REPORT={report}', f'DOCKER_HOST={os.environ.get("DOCKER_HOST", "unix:///var/run/docker.sock")}']
