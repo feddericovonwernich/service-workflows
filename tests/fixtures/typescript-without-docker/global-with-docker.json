@@ -2,31 +2,37 @@
   "modules": [
     {
       "file": "/service/test/a-hook.test.mjs",
+      "project": "",
       "state": "passed",
       "errors": []
     },
     {
       "file": "/service/test/b-describe.test.mjs",
+      "project": "",
       "state": "passed",
       "errors": []
     },
     {
       "file": "/service/test/c-toplevel.test.mjs",
+      "project": "",
       "state": "passed",
       "errors": []
     },
     {
       "file": "/service/test/d-skipif.test.mjs",
+      "project": "",
       "state": "passed",
       "errors": []
     },
     {
       "file": "/service/test/e-other.test.mjs",
+      "project": "",
       "state": "passed",
       "errors": []
     },
     {
       "file": "/service/test/f-wrapped.test.mjs",
+      "project": "",
       "state": "passed",
       "errors": []
     }
@@ -34,66 +40,77 @@
   "tests": [
     {
       "file": "/service/test/a-hook.test.mjs",
+      "project": "",
       "name": "real",
       "state": "passed",
       "errors": []
     },
     {
       "file": "/service/test/a-hook.test.mjs",
+      "project": "",
       "name": "fake beside",
       "state": "passed",
       "errors": []
     },
     {
       "file": "/service/test/b-describe.test.mjs",
+      "project": "",
       "name": "db > inside",
       "state": "passed",
       "errors": []
     },
     {
       "file": "/service/test/b-describe.test.mjs",
+      "project": "",
       "name": "outside fake",
       "state": "passed",
       "errors": []
     },
     {
       "file": "/service/test/c-toplevel.test.mjs",
+      "project": "",
       "name": "real",
       "state": "passed",
       "errors": []
     },
     {
       "file": "/service/test/d-skipif.test.mjs",
+      "project": "",
       "name": "real",
       "state": "passed",
       "errors": []
     },
     {
       "file": "/service/test/d-skipif.test.mjs",
+      "project": "",
       "name": "skipped on purpose",
       "state": "skipped",
       "errors": []
     },
     {
       "file": "/service/test/d-skipif.test.mjs",
+      "project": "",
       "name": "dup",
       "state": "passed",
       "errors": []
     },
     {
       "file": "/service/test/d-skipif.test.mjs",
+      "project": "",
       "name": "dup",
       "state": "passed",
       "errors": []
     },
     {
       "file": "/service/test/e-other.test.mjs",
+      "project": "",
       "name": "t",
       "state": "passed",
       "errors": []
     },
     {
       "file": "/service/test/f-wrapped.test.mjs",
+      "project": "",
       "name": "wrapped",
       "state": "passed",
       "errors": []

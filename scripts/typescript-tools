@@ -103,11 +103,11 @@ WITHOUT_DOCKER = 'service-workflows.quality=without-docker'
 
 
 def remove(container):
-    """Force-removes a container; one already gone is fine."""
+    """Force-removes a container; one already gone, or being removed by another gate, is fine."""
     try:
         docker('DELETE', f'/containers/{container}?force=1')
     except DockerError as error:
-        if error.status != 404: raise
+        if error.status not in (404, 409): raise
 
 
 def run_without_docker(root, vitest, selection, report):
@@ -125,8 +125,13 @@ def run_without_docker(root, vitest, selection, report):
     # minutes), so another gate on this host is never touched.
     stale = json.loads(docker('GET', '/containers/json?all=1&filters=' + urllib.parse.quote(json.dumps({'label': [WITHOUT_DOCKER], 'status': ['exited', 'created', 'dead']}))))
     for entry in stale:
-        if time.time() - entry.get('Created', time.time()) > 3600: remove(entry['Id'])
-    # The gate's own environment, minus Docker: the integration pass sees no CI variable either.
+        if time.time() - entry.get('Created', time.time()) > 3600:
+            try:
+                remove(entry['Id'])
+            except (OSError, ValueError, http.client.HTTPException) as error:
+                print(f'[typescript-tools] could not remove an old run without Docker: {error}', flush=True)
+    # The image's environment plus the gate's HOME, DOCKER_HOST and TESTCONTAINERS_HOST_OVERRIDE (no CI
+    # variable, as in the integration pass); the socket and the network are what is missing.
     environment = ['HOME=/tmp', f'QUALITY_TEST_REPORT={report}', f'DOCKER_HOST={os.environ.get("DOCKER_HOST", "unix:///var/run/docker.sock")}']
     if 'TESTCONTAINERS_HOST_OVERRIDE' in os.environ: environment.append(f'TESTCONTAINERS_HOST_OVERRIDE={os.environ["TESTCONTAINERS_HOST_OVERRIDE"]}')
     config = {'Image': image, 'User': f'{os.getuid()}:{os.getgid()}', 'WorkingDir': str(root), 'Env': environment,

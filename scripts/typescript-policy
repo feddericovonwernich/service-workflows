@@ -334,17 +334,22 @@ def docker_dependent(with_docker, without_docker, vitest_report):
     except ValueError:
         return ['the integration pass produced no test record']
     # The record must list what Vitest's own report of the integration pass lists, so a reporter that
-    # records fewer tests cannot shrink the check.
-    recorded = {}
+    # records fewer tests cannot shrink the check. A file run by several Vitest projects appears once per
+    # project on both sides, so counts are summed.
+    recorded, reported = {}, {}
     for test in with_docker['tests']:
         if test['state'] == 'passed':
             path = Path(test['file']).resolve()
             recorded[path] = recorded.get(path, 0) + 1
     try:
-        reported = {Path(s['name']).resolve(): sum(a['status'] == 'passed' for a in s['assertionResults']) for s in vitest_report['testResults']}
+        for suite in vitest_report['testResults']:
+            passed = sum(a['status'] == 'passed' for a in suite['assertionResults'])
+            if passed:
+                path = Path(suite['name']).resolve()
+                reported[path] = reported.get(path, 0) + passed
     except (TypeError, KeyError):
         return ['the integration pass produced no Vitest report']
-    if recorded != {path: count for path, count in reported.items() if count}:
+    if recorded != reported:
         return ["the integration pass's test record does not match its Vitest report"]
     try:
         without_docker = _recorded(without_docker)
@@ -352,23 +357,25 @@ def docker_dependent(with_docker, without_docker, vitest_report):
         return ['the run without Docker produced no test record']
     stopped = lambda errors: any(NO_DOCKER in str(error) for error in errors)
     if not without_docker['modules'] and stopped(without_docker['errors']): return []
-    loaded = {Path(m['file']).resolve(): m for m in without_docker['modules']}
+    where = lambda entry: (Path(entry['file']).resolve(), entry.get('project', ''))
+    failed_to_load = {where(m) for m in without_docker['modules'] if stopped(m['errors'])}
+    loaded = {where(m) for m in without_docker['modules']}
+    listed = {where(t) for t in without_docker['tests']}
     credited = {}
     for test in without_docker['tests']:
         if test['state'] != 'passed' and stopped(test['errors']):
-            key = (Path(test['file']).resolve(), test['name'])
+            key = (*where(test), test['name'])
             credited[key] = credited.get(key, 0) + 1
-    listed = {Path(t['file']).resolve() for t in without_docker['tests']}
     survivors, seen = [], {}
     for test in with_docker['tests']:
         if test['state'] != 'passed': continue
-        path = Path(test['file']).resolve()
-        key = (path, test['name'])
+        module = where(test)
+        key = (*module, test['name'])
         seen[key] = seen.get(key, 0) + 1
-        module = loaded.get(path)
-        if path not in listed and module is not None and stopped(module['errors']): continue
+        if module not in listed and module in failed_to_load: continue
         if seen[key] > credited.get(key, 0):
-            survivors.append(f"{path.name} > {test['name']}" + ('' if module else ' (not run)'))
+            project = f' [{module[1]}]' if module[1] else ''
+            survivors.append(f"{module[0].name}{project} > {test['name']}" + ('' if module in loaded else ' (not run)'))
     return survivors
 
 def test_partition(root, unit_report, integration_report):

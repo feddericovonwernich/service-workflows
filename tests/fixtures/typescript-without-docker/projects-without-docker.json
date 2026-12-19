@@ -1,0 +1,133 @@
+{
+  "modules": [
+    {
+      "file": "/service/test/c-toplevel.test.mjs",
+      "project": "one",
+      "state": "failed",
+      "errors": [
+        "Error: Could not find a working container runtime strategy"
+      ]
+    },
+    {
+      "file": "/service/test/d-skipif.test.mjs",
+      "project": "one",
+      "state": "failed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/f-wrapped.test.mjs",
+      "project": "one",
+      "state": "failed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/c-toplevel.test.mjs",
+      "project": "two",
+      "state": "failed",
+      "errors": [
+        "Error: Could not find a working container runtime strategy"
+      ]
+    },
+    {
+      "file": "/service/test/d-skipif.test.mjs",
+      "project": "two",
+      "state": "failed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/f-wrapped.test.mjs",
+      "project": "two",
+      "state": "failed",
+      "errors": []
+    }
+  ],
+  "tests": [
+    {
+      "file": "/service/test/d-skipif.test.mjs",
+      "project": "one",
+      "name": "real",
+      "state": "failed",
+      "errors": [
+        "Error: Could not find a working container runtime strategy"
+      ]
+    },
+    {
+      "file": "/service/test/d-skipif.test.mjs",
+      "project": "one",
+      "name": "skipped on purpose",
+      "state": "skipped",
+      "errors": []
+    },
+    {
+      "file": "/service/test/d-skipif.test.mjs",
+      "project": "one",
+      "name": "dup",
+      "state": "failed",
+      "errors": [
+        "Error: Could not find a working container runtime strategy"
+      ]
+    },
+    {
+      "file": "/service/test/d-skipif.test.mjs",
+      "project": "one",
+      "name": "dup",
+      "state": "failed",
+      "errors": [
+        "Error: Could not find a working container runtime strategy"
+      ]
+    },
+    {
+      "file": "/service/test/f-wrapped.test.mjs",
+      "project": "one",
+      "name": "wrapped",
+      "state": "failed",
+      "errors": [
+        "Error: database fixture failed to start\nCaused by: Error: Could not find a working container runtime strategy"
+      ]
+    },
+    {
+      "file": "/service/test/d-skipif.test.mjs",
+      "project": "two",
+      "name": "real",
+      "state": "failed",
+      "errors": [
+        "Error: Could not find a working container runtime strategy"
+      ]
+    },
+    {
+      "file": "/service/test/d-skipif.test.mjs",
+      "project": "two",
+      "name": "skipped on purpose",
+      "state": "skipped",
+      "errors": []
+    },
+    {
+      "file": "/service/test/d-skipif.test.mjs",
+      "project": "two",
+      "name": "dup",
+      "state": "failed",
+      "errors": [
+        "Error: Could not find a working container runtime strategy"
+      ]
+    },
+    {
+      "file": "/service/test/d-skipif.test.mjs",
+      "project": "two",
+      "name": "dup",
+      "state": "failed",
+      "errors": [
+        "Error: Could not find a working container runtime strategy"
+      ]
+    },
+    {
+      "file": "/service/test/f-wrapped.test.mjs",
+      "project": "two",
+      "name": "wrapped",
+      "state": "failed",
+      "errors": [
+        "Error: database fixture failed to start\nCaused by: Error: Could not find a working container runtime strategy"
+      ]
+    }
+  ],
+  "errors": []
+}

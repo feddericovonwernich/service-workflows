@@ -2,7 +2,8 @@
 // file named by QUALITY_TEST_REPORT, every test with its state and the errors that decided it: its own, or
 // those of the nearest enclosing suite or module that failed (a failed beforeAll leaves its tests
 // "skipped" with no error of their own, and Vitest's JSON report drops suite errors). Modules that
-// failed to load and errors outside any test (a failed globalSetup) are listed too.
+// failed to load and errors outside any test (a failed globalSetup) are listed too. Each module and test
+// carries its Vitest project's name, since one file can run in several projects.
 import { writeFileSync } from "node:fs";
 
 // Each error with its causes and, for an AggregateError, the errors it holds (a fixture helper that wraps
@@ -31,11 +32,18 @@ export default class TestReporter {
   onTestRunEnd(testModules, unhandledErrors) {
     const report = { modules: [], tests: [], errors: messages(unhandledErrors) };
     for (const module of testModules) {
-      report.modules.push({ file: module.moduleId, state: module.state(), errors: messages(module.errors()) });
+      const project = module.project?.name ?? "";
+      report.modules.push({ file: module.moduleId, project, state: module.state(), errors: messages(module.errors()) });
       for (const test of module.children.allTests()) {
         const result = test.result();
         const own = messages(result?.errors);
-        report.tests.push({ file: module.moduleId, name: test.fullName, state: result?.state ?? "pending", errors: own.length ? own : inherited(test) });
+        report.tests.push({
+          file: module.moduleId,
+          project,
+          name: test.fullName,
+          state: result?.state ?? "pending",
+          errors: own.length ? own : inherited(test),
+        });
       }
     }
     writeFileSync(process.env.QUALITY_TEST_REPORT, JSON.stringify(report, null, 2) + "\n");

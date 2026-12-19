@@ -348,6 +348,13 @@ class PolicyTests(unittest.TestCase):
         # A globalSetup that starts containers stops the whole run.
         self.assertEqual(policy.docker_dependent(record('global-with-docker'), record('global-without-docker'),
                                                  record('global-with-docker-vitest')), [])
+        # A file run by two Vitest projects is judged once per project.
+        projects = record('projects-with-docker')
+        self.assertEqual(policy.docker_dependent(projects, record('projects-without-docker'), record('projects-with-docker-vitest')), [])
+        one_passes = record('projects-without-docker')
+        next(t for t in one_passes['tests'] if t['project'] == 'two' and t['name'] == 'real')['state'] = 'passed'
+        self.assertEqual(policy.docker_dependent(projects, one_passes, record('projects-with-docker-vitest')),
+                         ['d-skipif.test.mjs [two] > real'])
         # The record of the integration pass must list what Vitest's report lists.
         for shrunk in ({'modules': [], 'tests': [], 'errors': []},
                        dict(with_docker, tests=[t for t in with_docker['tests'] if t['name'] != 'dup'])):

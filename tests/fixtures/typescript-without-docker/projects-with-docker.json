@@ -1,0 +1,127 @@
+{
+  "modules": [
+    {
+      "file": "/service/test/c-toplevel.test.mjs",
+      "project": "one",
+      "state": "passed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/d-skipif.test.mjs",
+      "project": "one",
+      "state": "passed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/f-wrapped.test.mjs",
+      "project": "one",
+      "state": "passed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/c-toplevel.test.mjs",
+      "project": "two",
+      "state": "passed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/d-skipif.test.mjs",
+      "project": "two",
+      "state": "passed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/f-wrapped.test.mjs",
+      "project": "two",
+      "state": "passed",
+      "errors": []
+    }
+  ],
+  "tests": [
+    {
+      "file": "/service/test/c-toplevel.test.mjs",
+      "project": "one",
+      "name": "real",
+      "state": "passed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/d-skipif.test.mjs",
+      "project": "one",
+      "name": "real",
+      "state": "passed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/d-skipif.test.mjs",
+      "project": "one",
+      "name": "skipped on purpose",
+      "state": "skipped",
+      "errors": []
+    },
+    {
+      "file": "/service/test/d-skipif.test.mjs",
+      "project": "one",
+      "name": "dup",
+      "state": "passed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/d-skipif.test.mjs",
+      "project": "one",
+      "name": "dup",
+      "state": "passed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/f-wrapped.test.mjs",
+      "project": "one",
+      "name": "wrapped",
+      "state": "passed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/c-toplevel.test.mjs",
+      "project": "two",
+      "name": "real",
+      "state": "passed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/d-skipif.test.mjs",
+      "project": "two",
+      "name": "real",
+      "state": "passed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/d-skipif.test.mjs",
+      "project": "two",
+      "name": "skipped on purpose",
+      "state": "skipped",
+      "errors": []
+    },
+    {
+      "file": "/service/test/d-skipif.test.mjs",
+      "project": "two",
+      "name": "dup",
+      "state": "passed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/d-skipif.test.mjs",
+      "project": "two",
+      "name": "dup",
+      "state": "passed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/f-wrapped.test.mjs",
+      "project": "two",
+      "name": "wrapped",
+      "state": "passed",
+      "errors": []
+    }
+  ],
+  "errors": []
+}

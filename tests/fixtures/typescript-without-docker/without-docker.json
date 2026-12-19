@@ -2,6 +2,7 @@
   "modules": [
     {
       "file": "/service/test/a-hook.test.mjs",
+      "project": "",
       "state": "failed",
       "errors": [
         "Error: Could not find a working container runtime strategy"
@@ -9,11 +10,13 @@
     },
     {
       "file": "/service/test/b-describe.test.mjs",
+      "project": "",
       "state": "failed",
       "errors": []
     },
     {
       "file": "/service/test/c-toplevel.test.mjs",
+      "project": "",
       "state": "failed",
       "errors": [
         "Error: Could not find a working container runtime strategy"
@@ -21,11 +24,13 @@
     },
     {
       "file": "/service/test/d-skipif.test.mjs",
+      "project": "",
       "state": "failed",
       "errors": []
     },
     {
       "file": "/service/test/e-other.test.mjs",
+      "project": "",
       "state": "failed",
       "errors": [
         "SystemError: A system error occurred: uv_os_get_passwd returned ENOENT (no such file or directory)"
@@ -33,6 +38,7 @@
     },
     {
       "file": "/service/test/f-wrapped.test.mjs",
+      "project": "",
       "state": "failed",
       "errors": []
     }
@@ -40,6 +46,7 @@
   "tests": [
     {
       "file": "/service/test/a-hook.test.mjs",
+      "project": "",
       "name": "real",
       "state": "skipped",
       "errors": [
@@ -48,6 +55,7 @@
     },
     {
       "file": "/service/test/a-hook.test.mjs",
+      "project": "",
       "name": "fake beside",
       "state": "skipped",
       "errors": [
@@ -56,6 +64,7 @@
     },
     {
       "file": "/service/test/b-describe.test.mjs",
+      "project": "",
       "name": "db > inside",
       "state": "skipped",
       "errors": [
@@ -64,12 +73,14 @@
     },
     {
       "file": "/service/test/b-describe.test.mjs",
+      "project": "",
       "name": "outside fake",
       "state": "passed",
       "errors": []
     },
     {
       "file": "/service/test/d-skipif.test.mjs",
+      "project": "",
       "name": "real",
       "state": "failed",
       "errors": [
@@ -78,12 +89,14 @@
     },
     {
       "file": "/service/test/d-skipif.test.mjs",
+      "project": "",
       "name": "skipped on purpose",
       "state": "skipped",
       "errors": []
     },
     {
       "file": "/service/test/d-skipif.test.mjs",
+      "project": "",
       "name": "dup",
       "state": "failed",
       "errors": [
@@ -92,6 +105,7 @@
     },
     {
       "file": "/service/test/d-skipif.test.mjs",
+      "project": "",
       "name": "dup",
       "state": "failed",
       "errors": [
@@ -100,6 +114,7 @@
     },
     {
       "file": "/service/test/f-wrapped.test.mjs",
+      "project": "",
       "name": "wrapped",
       "state": "failed",
       "errors": [
