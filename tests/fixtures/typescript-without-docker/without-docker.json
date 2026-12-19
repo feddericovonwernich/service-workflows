@@ -1,0 +1,98 @@
+{
+  "modules": [
+    {
+      "file": "/service/test/a-hook.test.mjs",
+      "state": "failed",
+      "errors": [
+        "Error: Could not find a working container runtime strategy"
+      ]
+    },
+    {
+      "file": "/service/test/b-describe.test.mjs",
+      "state": "failed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/c-toplevel.test.mjs",
+      "state": "failed",
+      "errors": [
+        "Error: Could not find a working container runtime strategy"
+      ]
+    },
+    {
+      "file": "/service/test/d-skipif.test.mjs",
+      "state": "failed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/e-other.test.mjs",
+      "state": "failed",
+      "errors": [
+        "SystemError: A system error occurred: uv_os_get_passwd returned ENOENT (no such file or directory)"
+      ]
+    }
+  ],
+  "tests": [
+    {
+      "file": "/service/test/a-hook.test.mjs",
+      "name": "real",
+      "state": "skipped",
+      "errors": [
+        "Error: Could not find a working container runtime strategy"
+      ]
+    },
+    {
+      "file": "/service/test/a-hook.test.mjs",
+      "name": "fake beside",
+      "state": "skipped",
+      "errors": [
+        "Error: Could not find a working container runtime strategy"
+      ]
+    },
+    {
+      "file": "/service/test/b-describe.test.mjs",
+      "name": "db > inside",
+      "state": "skipped",
+      "errors": [
+        "Error: Could not find a working container runtime strategy"
+      ]
+    },
+    {
+      "file": "/service/test/b-describe.test.mjs",
+      "name": "outside fake",
+      "state": "passed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/d-skipif.test.mjs",
+      "name": "real",
+      "state": "failed",
+      "errors": [
+        "Error: Could not find a working container runtime strategy"
+      ]
+    },
+    {
+      "file": "/service/test/d-skipif.test.mjs",
+      "name": "skipped on purpose",
+      "state": "skipped",
+      "errors": []
+    },
+    {
+      "file": "/service/test/d-skipif.test.mjs",
+      "name": "dup",
+      "state": "failed",
+      "errors": [
+        "Error: Could not find a working container runtime strategy"
+      ]
+    },
+    {
+      "file": "/service/test/d-skipif.test.mjs",
+      "name": "dup",
+      "state": "failed",
+      "errors": [
+        "Error: Could not find a working container runtime strategy"
+      ]
+    }
+  ],
+  "errors": []
+}

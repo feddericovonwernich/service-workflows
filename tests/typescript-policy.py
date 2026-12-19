@@ -1,3 +1,4 @@
+import copy
 import importlib.machinery
 from contextlib import redirect_stdout
 import base64
@@ -331,27 +332,38 @@ class PolicyTests(unittest.TestCase):
             (root / 'src/adapters').rmdir()
             self.assertIsNone(policy.adapter_coverage(summary(**{str(app): (10, 10)}), root))
 
-    def test_integration_tests_must_fail_without_docker(self):
-        def report(*suites):
-            return {'testResults': [{'name': name, 'status': status, 'assertionResults': [{'fullName': t, 'status': s} for t, s in tests]}
-                                     for name, status, tests in suites]}
-        ran = report(('/s/test/a.test.mjs', 'passed', [('a one', 'passed'), ('a two', 'passed')]),
-                     ('/s/test/b.test.mjs', 'passed', [('b one', 'passed')]))
-        failed = report(('/s/test/a.test.mjs', 'failed', [('a one', 'failed'), ('a two', 'failed')]),
-                        ('/s/test/b.test.mjs', 'failed', []))
-        self.assertEqual(policy.docker_dependent(ran, failed), [])
-        # One fake test beside a real one in the same file is named; so are skipped and missing tests.
-        self.assertEqual(policy.docker_dependent(ran, report(('/s/test/a.test.mjs', 'failed', [('a one', 'failed'), ('a two', 'passed')]),
-                                                             ('/s/test/b.test.mjs', 'failed', []))), ['a.test.mjs > a two'])
-        self.assertEqual(policy.docker_dependent(ran, report(('/s/test/a.test.mjs', 'passed', [('a one', 'skipped'), ('a two', 'pending')]),
-                                                             ('/s/test/b.test.mjs', 'failed', []))), ['a.test.mjs > a one', 'a.test.mjs > a two'])
-        self.assertEqual(policy.docker_dependent(ran, report(('/s/test/a.test.mjs', 'failed', [('a one', 'failed')]))),
-                         ['a.test.mjs > a two', 'b.test.mjs > b one (not run)'])
-        # A file that loaded but reported no tests did not fail.
-        self.assertEqual(policy.docker_dependent(ran, report(('/s/test/a.test.mjs', 'passed', []), ('/s/test/b.test.mjs', 'failed', []))),
-                         ['a.test.mjs > a one', 'a.test.mjs > a two'])
-        for broken in (None, {}, {'testResults': None}):
-            self.assertEqual(policy.docker_dependent(ran, broken), ['the run without Docker produced no Vitest results'])
+    def test_integration_tests_must_be_stopped_by_missing_docker(self):
+        # Records from real Vitest runs of tests/fixtures/typescript-without-docker/test/ through
+        # scripts/typescript-test-reporter.mjs, with Docker and in a container with no socket, no network
+        # and no passwd entry (stack traces cut, paths made relative to /service).
+        fixtures = Path(__file__).resolve().parent / 'fixtures/typescript-without-docker'
+        record = lambda name: json.loads((fixtures / f'{name}.json').read_text())
+        with_docker, without = record('with-docker'), record('without-docker')
+        # Caught: a passing test beside a failed describe hook, and a file that failed for another
+        # reason (no user). Credited: a failed file-level hook (both its tests, judged together), a
+        # container started at load time, each test that failed itself, and both tests named "dup".
+        self.assertEqual(policy.docker_dependent(with_docker, without),
+                         ['b-describe.test.mjs > outside fake', 'e-other.test.mjs > t'])
+        # A globalSetup that starts containers stops the whole run.
+        self.assertEqual(policy.docker_dependent(record('global-with-docker'), record('global-without-docker')), [])
+        # Duplicate names are counted: one "dup" passing is caught.
+        once = copy.deepcopy(without)
+        next(t for t in once['tests'] if t['name'] == 'dup')['state'] = 'passed'
+        self.assertIn('d-skipif.test.mjs > dup', policy.docker_dependent(with_docker, once))
+        # A failure for any other reason, a missing file and a broken record do not count.
+        other = copy.deepcopy(without)
+        for test in other['tests']: test['errors'] = ['Error: connect ECONNREFUSED 127.0.0.1:5432']
+        self.assertIn('d-skipif.test.mjs > real', policy.docker_dependent(with_docker, other))
+        gone = copy.deepcopy(without)
+        gone['modules'] = [m for m in gone['modules'] if not m['file'].endswith('d-skipif.test.mjs')]
+        gone['tests'] = [t for t in gone['tests'] if not t['file'].endswith('d-skipif.test.mjs')]
+        self.assertIn('d-skipif.test.mjs > real (not run)', policy.docker_dependent(with_docker, gone))
+        global_other = record('global-without-docker')
+        global_other['errors'] = ['Error: Cannot find module ./setup.mjs']
+        self.assertEqual(len(policy.docker_dependent(with_docker, global_other)), 9)
+        for broken in (None, {}, {'modules': [], 'tests': None, 'errors': []}):
+            self.assertEqual(policy.docker_dependent(with_docker, broken), ['the run without Docker produced no test record'])
+            self.assertEqual(policy.docker_dependent(broken, without), ['the integration pass produced no test record'])
 
     def test_security_retains_and_checks_severity(self):
         with tempfile.TemporaryDirectory() as directory:

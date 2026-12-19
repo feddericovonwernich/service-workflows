@@ -120,7 +120,7 @@ if [[ $mode == quality ]]; then
   args+=(-e TRIVY_CACHE_DIR=/tmp/trivy-cache -e TRIVY_DB_LOCK=/tmp/trivy-db-lock
     -v "$identity_dir/trivy:/tmp/trivy-cache" -v "$trivy_cache/db:/tmp/trivy-cache/db"
     -v "$trivy_cache/lock:/tmp/trivy-db-lock")
-  args+=(-e "QUALITY_TOOLS_IMAGE=$image")
+  args+=(-e "QUALITY_TOOLS_IMAGE=$image" -e "QUALITY_IDENTITY_DIR=$identity_dir")
   args+=(-e "QUALITY_BASE_REVISION=$base_revision" -e "QUALITY_BASE_DIRECTORY=$base_directory"
     -v "$identity_dir/baseline:$identity_dir/baseline")
 fi

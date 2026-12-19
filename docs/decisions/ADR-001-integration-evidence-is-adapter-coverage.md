@@ -33,12 +33,12 @@ Option 1, with these rules:
 
 ## Update (2026-12-19)
 
-[ADR-002](ADR-002-container-tests-must-fail-without-docker.md) adds a rerun of the integration tests without Docker or network, in which every one must fail. Tests that import Testcontainers but run against fakes are now refused; the deliberate cases are listed there.
+[ADR-002](ADR-002-container-tests-must-fail-without-docker.md) adds a rerun of the integration tests without Docker or network, in which Testcontainers must stop every one. Tests that import Testcontainers but do not need the containers are refused, individually when each starts its own container and together when they share a setup; the limits are listed there. Container tests now run twice: once with Docker, and once without it, where they fail within seconds.
 
 ## Consequences
 
 - Services must keep adapters in `src/adapters/` and fast tests in `test/unit/`. `QUALITY-POLICY.md` says so.
 - The checks show that the adapters ran in tests that import Testcontainers. They do not show that each test started a container, nor that each result was asserted: a deliberate cheat that imports Testcontainers and runs adapters against fakes, or without asserting, still passes. The template's fake-parity rule ties the fakes' SQL and management API assumptions to container tests; review covers the rest.
 - A service that sets Vitest's `include` keeps working: the unit pass selects with a path filter, not `--dir test/unit`, which would resolve `include` against `test/unit/`.
-- The test step costs one more Vitest start and a merge, a few seconds. Container tests still run once.
+- The test step costs one more Vitest start and a merge, a few seconds. Container tests still run once with Docker (ADR-002 adds a quick run without it).
 - `tests/typescript-policy.py` holds the negative fixtures for `adapter_coverage` (trivial container coverage, a missing, zero or ignored adapter file). `tests/typescript-central-checks.py`, which runs against a generated and installed service, holds those for `test_partition` (unit tests in the integration pass, a missed or unusually named unit test, fast tests moved out of `test/unit/`, and a Testcontainers "import" that is only a comment, a string, a template literal, a regular expression, a method call or type-only). These test the checks on hand-written reports. The Vitest selection itself was checked by hand on a copy of the template (with `test.dir: "test"`, with `include`, and with the fast tests copied to `test/fast/`); nothing in CI drives `run_tests` on a fixture service.

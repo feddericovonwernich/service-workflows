@@ -1,0 +1,7 @@
+{
+  "modules": [],
+  "tests": [],
+  "errors": [
+    "Error: Could not find a working container runtime strategy"
+  ]
+}

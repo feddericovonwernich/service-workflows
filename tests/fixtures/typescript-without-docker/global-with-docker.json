@@ -1,0 +1,92 @@
+{
+  "modules": [
+    {
+      "file": "/service/test/a-hook.test.mjs",
+      "state": "passed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/b-describe.test.mjs",
+      "state": "passed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/c-toplevel.test.mjs",
+      "state": "passed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/d-skipif.test.mjs",
+      "state": "passed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/e-other.test.mjs",
+      "state": "passed",
+      "errors": []
+    }
+  ],
+  "tests": [
+    {
+      "file": "/service/test/a-hook.test.mjs",
+      "name": "real",
+      "state": "passed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/a-hook.test.mjs",
+      "name": "fake beside",
+      "state": "passed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/b-describe.test.mjs",
+      "name": "db > inside",
+      "state": "passed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/b-describe.test.mjs",
+      "name": "outside fake",
+      "state": "passed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/c-toplevel.test.mjs",
+      "name": "real",
+      "state": "passed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/d-skipif.test.mjs",
+      "name": "real",
+      "state": "passed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/d-skipif.test.mjs",
+      "name": "skipped on purpose",
+      "state": "skipped",
+      "errors": []
+    },
+    {
+      "file": "/service/test/d-skipif.test.mjs",
+      "name": "dup",
+      "state": "passed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/d-skipif.test.mjs",
+      "name": "dup",
+      "state": "passed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/e-other.test.mjs",
+      "name": "t",
+      "state": "passed",
+      "errors": []
+    }
+  ],
+  "errors": []
+}
