@@ -80,7 +80,7 @@ Compiler artifacts can contain service code and build-time values. Anyone able t
 - Dependency advisory and image scans; HIGH/CRITICAL findings fail, lower severities are reported.
 - SBOM and machine-readable evidence keyed by source revision and, for images, image digest.
 
-The TypeScript manual mutation gate independently inventories mutations for every production source, rejects omitted or ignored mutants, and counts duplicate-equivalent mutants separately. Its threshold remains at least 80%.
+The TypeScript manual mutation gate independently inventories mutations for every production source, rejects omitted or ignored mutants, and counts duplicate-equivalent mutants separately. Its threshold remains at least 80%. The mutation job stops after 30 minutes: the template's full run takes about 8 (typescript-service-template run 50470194101), and a run that hangs or regresses should fail within half an hour, not run to GitHub's 6-hour default.
 
 ## Exception evidence
 
