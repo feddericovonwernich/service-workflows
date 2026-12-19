@@ -5,7 +5,18 @@
 // failed to load and errors outside any test (a failed globalSetup) are listed too.
 import { writeFileSync } from "node:fs";
 
-const messages = (errors) => (errors ?? []).map((error) => String(error?.stack || error?.message || error));
+// Each error with its causes and, for an AggregateError, the errors it holds (a fixture helper that wraps
+// Testcontainers' error keeps it as the cause).
+function text(error, seen = new Set()) {
+  if (error === null || typeof error !== "object") return String(error);
+  if (seen.has(error)) return "";
+  seen.add(error);
+  const parts = [String(error.stack || error.message || error)];
+  if (error.cause !== undefined) parts.push(`Caused by: ${text(error.cause, seen)}`);
+  for (const inner of Array.isArray(error.errors) ? error.errors : []) parts.push(text(inner, seen));
+  return parts.join("\n");
+}
+const messages = (errors) => (errors ?? []).map((error) => text(error));
 
 function inherited(task) {
   for (let node = task.parent; node; node = node.parent) {

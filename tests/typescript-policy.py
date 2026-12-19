@@ -338,32 +338,39 @@ class PolicyTests(unittest.TestCase):
         # and no passwd entry (stack traces cut, paths made relative to /service).
         fixtures = Path(__file__).resolve().parent / 'fixtures/typescript-without-docker'
         record = lambda name: json.loads((fixtures / f'{name}.json').read_text())
-        with_docker, without = record('with-docker'), record('without-docker')
+        with_docker, without, vitest = record('with-docker'), record('without-docker'), record('with-docker-vitest')
+        check = lambda without_docker, with_record=with_docker: policy.docker_dependent(with_record, without_docker, vitest)
         # Caught: a passing test beside a failed describe hook, and a file that failed for another
         # reason (no user). Credited: a failed file-level hook (both its tests, judged together), a
-        # container started at load time, each test that failed itself, and both tests named "dup".
-        self.assertEqual(policy.docker_dependent(with_docker, without),
-                         ['b-describe.test.mjs > outside fake', 'e-other.test.mjs > t'])
+        # container started at load time, each test that failed itself, both tests named "dup", and a
+        # helper that wraps Testcontainers' error as its cause.
+        self.assertEqual(check(without), ['b-describe.test.mjs > outside fake', 'e-other.test.mjs > t'])
         # A globalSetup that starts containers stops the whole run.
-        self.assertEqual(policy.docker_dependent(record('global-with-docker'), record('global-without-docker')), [])
+        self.assertEqual(policy.docker_dependent(record('global-with-docker'), record('global-without-docker'),
+                                                 record('global-with-docker-vitest')), [])
+        # The record of the integration pass must list what Vitest's report lists.
+        for shrunk in ({'modules': [], 'tests': [], 'errors': []},
+                       dict(with_docker, tests=[t for t in with_docker['tests'] if t['name'] != 'dup'])):
+            self.assertEqual(check(without, shrunk), ["the integration pass's test record does not match its Vitest report"])
+        self.assertEqual(policy.docker_dependent(with_docker, without, {}), ['the integration pass produced no Vitest report'])
         # Duplicate names are counted: one "dup" passing is caught.
         once = copy.deepcopy(without)
         next(t for t in once['tests'] if t['name'] == 'dup')['state'] = 'passed'
-        self.assertIn('d-skipif.test.mjs > dup', policy.docker_dependent(with_docker, once))
+        self.assertIn('d-skipif.test.mjs > dup', check(once))
         # A failure for any other reason, a missing file and a broken record do not count.
         other = copy.deepcopy(without)
         for test in other['tests']: test['errors'] = ['Error: connect ECONNREFUSED 127.0.0.1:5432']
-        self.assertIn('d-skipif.test.mjs > real', policy.docker_dependent(with_docker, other))
+        self.assertIn('d-skipif.test.mjs > real', check(other))
         gone = copy.deepcopy(without)
         gone['modules'] = [m for m in gone['modules'] if not m['file'].endswith('d-skipif.test.mjs')]
         gone['tests'] = [t for t in gone['tests'] if not t['file'].endswith('d-skipif.test.mjs')]
-        self.assertIn('d-skipif.test.mjs > real (not run)', policy.docker_dependent(with_docker, gone))
+        self.assertIn('d-skipif.test.mjs > real (not run)', check(gone))
         global_other = record('global-without-docker')
         global_other['errors'] = ['Error: Cannot find module ./setup.mjs']
-        self.assertEqual(len(policy.docker_dependent(with_docker, global_other)), 9)
+        self.assertEqual(len(check(global_other)), 10)
         for broken in (None, {}, {'modules': [], 'tests': None, 'errors': []}):
-            self.assertEqual(policy.docker_dependent(with_docker, broken), ['the run without Docker produced no test record'])
-            self.assertEqual(policy.docker_dependent(broken, without), ['the integration pass produced no test record'])
+            self.assertEqual(check(broken), ['the run without Docker produced no test record'])
+            self.assertEqual(check(without, broken), ['the integration pass produced no test record'])
 
     def test_security_retains_and_checks_severity(self):
         with tempfile.TemporaryDirectory() as directory:

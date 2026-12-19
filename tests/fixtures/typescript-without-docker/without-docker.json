@@ -30,6 +30,11 @@
       "errors": [
         "SystemError: A system error occurred: uv_os_get_passwd returned ENOENT (no such file or directory)"
       ]
+    },
+    {
+      "file": "/service/test/f-wrapped.test.mjs",
+      "state": "failed",
+      "errors": []
     }
   ],
   "tests": [
@@ -91,6 +96,14 @@
       "state": "failed",
       "errors": [
         "Error: Could not find a working container runtime strategy"
+      ]
+    },
+    {
+      "file": "/service/test/f-wrapped.test.mjs",
+      "name": "wrapped",
+      "state": "failed",
+      "errors": [
+        "Error: database fixture failed to start\nCaused by: Error: Could not find a working container runtime strategy"
       ]
     }
   ],

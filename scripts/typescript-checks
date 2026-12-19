@@ -39,7 +39,8 @@ def integration(root):
     if adapters is None: raise ValueError('tests outside test/unit must cover every file in src/adapters, over 80% of its lines')
     covered, total = adapters
     records = [root / f'target/quality/{name}.json' for name in ('integration-tests', 'without-docker-tests')]
-    survivors = policy.docker_dependent(*(policy.load(path) if path.exists() else None for path in records))
+    survivors = policy.docker_dependent(*(policy.load(path) if path.exists() else None for path in records),
+                                        policy.load(root / 'target/quality/vitest-integration.json'))
     if survivors:
         shown = '; '.join(survivors[:10]) + (f'; and {len(survivors) - 10} more' if len(survivors) > 10 else '')
         raise ValueError('tests outside test/unit must need the real services; without Docker or network these were not stopped by '

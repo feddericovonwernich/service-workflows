@@ -24,6 +24,11 @@
       "file": "/service/test/e-other.test.mjs",
       "state": "passed",
       "errors": []
+    },
+    {
+      "file": "/service/test/f-wrapped.test.mjs",
+      "state": "passed",
+      "errors": []
     }
   ],
   "tests": [
@@ -84,6 +89,12 @@
     {
       "file": "/service/test/e-other.test.mjs",
       "name": "t",
+      "state": "passed",
+      "errors": []
+    },
+    {
+      "file": "/service/test/f-wrapped.test.mjs",
+      "name": "wrapped",
       "state": "passed",
       "errors": []
     }
