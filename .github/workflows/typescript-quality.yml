@@ -181,11 +181,11 @@ jobs:
           path: |
             service/target/quality/
             service/target/trivy-fs.json
-            service/coverage/coverage-summary.json
+            service/coverage/
             service/template/target/quality/
             service/template/target/trivy-fs.json
-            service/template/coverage/coverage-summary.json
+            service/template/coverage/
             ${{ runner.temp }}/quality-generated/quality-check/target/quality/
             ${{ runner.temp }}/quality-generated/quality-check/target/trivy-fs.json
-            ${{ runner.temp }}/quality-generated/quality-check/coverage/coverage-summary.json
+            ${{ runner.temp }}/quality-generated/quality-check/coverage/
           if-no-files-found: warn

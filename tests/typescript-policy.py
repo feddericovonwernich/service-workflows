@@ -303,12 +303,33 @@ class PolicyTests(unittest.TestCase):
             with patch.object(policy, 'mutation_inventory', side_effect=ValueError('analyzer failed')):
                 self.assertFalse(policy.mutation_ok(report(['Killed']), root))
 
-    def test_integration_requires_actual_passing_assertions(self):
-        def suite(name, status='passed'): return {'name':name,'assertionResults':[{'status':status}]}
-        good = {'testResults':[suite('test/postgres.integration.test.ts'), suite('test/rabbitmq.integration.test.ts')]}
-        self.assertTrue(policy.integration_ok(good))
-        self.assertFalse(policy.integration_ok({'testResults':[suite('test/postgres.test.ts')]}))
-        self.assertFalse(policy.integration_ok({'testResults':[suite('postgres', 'pending'), suite('rabbitmq')]}))
+    def test_integration_evidence_is_adapter_coverage_from_tests_outside_unit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'src/adapters/outbound').mkdir(parents=True)
+            app, store, broker = root / 'src/app.ts', root / 'src/adapters/outbound/store.ts', root / 'src/adapters/broker.ts'
+            for path in (app, store, broker): path.touch()
+            def summary(**files):
+                lines = {str(path): {'lines': {'covered': c, 'total': t}} for path, (c, t) in files.items()}
+                return {'total': {'lines': {'covered': 0, 'total': 1}}, **lines}
+            good = {app: (0, 10), store: (45, 50), broker: (40, 50)}
+            self.assertEqual(policy.adapter_coverage(summary(**{str(k): v for k, v in good.items()}), root), (85, 100))
+            # Container tests cut down to trivial assertions: the adapters are barely run, even if the
+            # fast unit tests (measured separately) still cover every line.
+            trivial = {str(app): (0, 10), str(store): (2, 50), str(broker): (2, 50)}
+            self.assertIsNone(policy.adapter_coverage(summary(**trivial), root))
+            self.assertIsNone(policy.adapter_coverage(summary(**{str(store): (40, 40)}), root))
+            self.assertIsNone(policy.adapter_coverage(summary(**{str(store): (50, 50), str(broker): (0, 10)}), root))
+            self.assertIsNone(policy.adapter_coverage(summary(**{str(store): (81, 50), str(broker): (1, 50)}), root))
+            self.assertIsNone(policy.adapter_coverage(summary(**{str(store): (40, 50), str(broker): (40, 50)}), root))
+            self.assertIsNone(policy.adapter_coverage(summary(**{str(store): (90, 90), str(broker): (0, 0)}), root))
+            broker.write_text('/* v8 ignore start */\nexport const hidden = 1;\n')
+            self.assertIsNone(policy.adapter_coverage(summary(**{str(k): v for k, v in good.items()}), root))
+            for path in (store, broker): path.unlink()
+            self.assertIsNone(policy.adapter_coverage(summary(**{str(app): (10, 10)}), root))
+            (root / 'src/adapters/outbound').rmdir()
+            (root / 'src/adapters').rmdir()
+            self.assertIsNone(policy.adapter_coverage(summary(**{str(app): (10, 10)}), root))
 
     def test_security_retains_and_checks_severity(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -279,11 +279,86 @@ def mutation_ok(report, root, nonmutable_evidence=None):
         return passed
     except (OSError, KeyError, TypeError, ValueError, AttributeError, subprocess.SubprocessError): return False
 
-def integration_ok(report):
+TEST_FILE = re.compile(r'\.(test|spec)\.[cm]?[jt]sx?$')
+COVERAGE_IGNORE = re.compile(r'\b(?:v8|c8|istanbul)\s+ignore\b')
+
+def any_files(directory):
+    """Whether a directory (not a link) holds any file."""
+    return directory.is_dir() and not directory.is_symlink() and any(p.is_file() for p in directory.rglob('*'))
+
+def test_files(directory):
+    """Test files under a directory (none when it is missing or a link), resolved."""
+    if not directory.is_dir() or directory.is_symlink(): return set()
+    return {p.resolve() for p in directory.rglob('*') if p.is_file() and TEST_FILE.search(p.name)}
+
+def js_facts(root, paths):
+    """What each JavaScript or TypeScript file imports, read with the service's own TypeScript parser
+    (typescript-imports.mjs): {resolved path: {"imports": [...], "strings": [...]}}."""
+    paths = sorted({Path(p).resolve() for p in paths})
+    if not paths: return {}
+    script = Path(__file__).resolve().parent / 'typescript-imports.mjs'
+    result = subprocess.run(['node', str(script), str(root), *map(str, paths)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+    return {Path(name).resolve(): value for name, value in json.loads(result.stdout).items()}
+
+CONTAINER_MODULE = re.compile(r'testcontainers(?:/.*)?|@testcontainers/.+')
+
+def starts_containers(facts):
+    """Whether a file's facts show a runtime import of Testcontainers: an import declaration with a
+    binding or none, an import() call or require(); type-only imports do not count."""
+    return any(CONTAINER_MODULE.fullmatch(entry['spec']) for entry in facts['imports'])
+
+
+def passed_files(report):
+    """Resolved test files with at least one passing assertion, from a Vitest JSON report."""
+    if not isinstance(report, dict) or not isinstance(report.get('testResults'), list): raise ValueError('invalid Vitest results')
+    return {Path(s['name']).resolve() for s in report['testResults'] if any(a['status'] == 'passed' for a in s['assertionResults'])}
+
+def test_partition(root, unit_report, integration_report):
+    """None when the unit pass ran exactly the tests in test/unit/ and the integration pass ran only tests
+    outside test/unit/ that import Testcontainers; otherwise the reason."""
     try:
-        suites = report['testResults']
-        return all(any(needle in s['name'].lower() and any(a['status'] == 'passed' for a in s['assertionResults']) for s in suites) for needle in ('postgres', 'rabbitmq'))
-    except (KeyError, TypeError, AttributeError): return False
+        unit_dir = (root / 'test/unit').resolve()
+        if unit_report is None:
+            if any_files(root / 'test/unit'): return 'test/unit/ holds files but the unit pass did not run'
+            unit = set()
+        else:
+            unit = passed_files(unit_report)
+            if not test_files(root / 'test/unit') <= unit or not all(path.is_relative_to(unit_dir) for path in unit):
+                return 'the unit pass did not run exactly the tests in test/unit/'
+        integration = passed_files(integration_report)
+        if not integration: return 'the integration pass ran no passing tests'
+        for path in sorted(integration):
+            if path.is_relative_to(unit_dir): return f'the integration pass ran a test in test/unit/: {path}'
+        facts = js_facts(root, integration)
+        for path in sorted(integration):
+            if not starts_containers(facts[path]): return f'an integration test does not import Testcontainers: {path}'
+        return None
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, subprocess.SubprocessError) as e: return f'invalid test results: {e}'
+
+def adapter_coverage(report, root):
+    """(covered, total) lines of src/adapters in the coverage report of the integration pass, or None.
+    Every adapter file must be reported with covered lines and no coverage-ignore hints, so trivial
+    container tests fail even when the fast unit tests cover everything."""
+    try:
+        adapters = (root / 'src/adapters').resolve(strict=True)
+        expected = {path for path in production_sources(root) if path.is_relative_to(adapters)}
+        if not expected: return None
+        files = {}
+        for name, data in report.items():
+            if name == 'total': continue
+            path = Path(name).resolve(strict=True)
+            if not path.is_relative_to(adapters): continue
+            if path in files: return None
+            files[path] = data['lines']
+        if set(files) != expected: return None
+        if any(COVERAGE_IGNORE.search(path.read_text(encoding='utf-8', errors='replace')) for path in files): return None
+        covered = total = 0
+        for lines in files.values():
+            if type(lines['covered']) is not int or type(lines['total']) is not int or not 0 <= lines['covered'] <= lines['total']: return None
+            if not lines['covered']: return None
+            covered, total = covered + lines['covered'], total + lines['total']
+        return (covered, total) if coverage_ok(covered, total) else None
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, subprocess.SubprocessError): return None
 
 def security_ok(report, exceptions, root):
     try:
@@ -502,7 +577,11 @@ def main():
         if not security_ok(load(root / 'target/trivy-fs.json'), exceptions, root): raise ValueError('vulnerability policy or invalid report')
     elif mode == 'tests':
         results = load(root / 'target/quality/vitest-results.json')
-        if not (type(results.get('numTotalTests')) is int and results['numTotalTests'] > 0 and results.get('numPassedTests') == results['numTotalTests'] and integration_ok(results)): raise ValueError('invalid test or integration evidence')
+        if not (type(results.get('numTotalTests')) is int and results['numTotalTests'] > 0 and results.get('numPassedTests') == results['numTotalTests']): raise ValueError('invalid test evidence')
+        unit = root / 'target/quality/vitest-unit.json'
+        reason = test_partition(root, load(unit) if unit.exists() else None, load(root / 'target/quality/vitest-integration.json'))
+        if reason: raise ValueError(f'invalid integration evidence: {reason}')
+        if adapter_coverage(load(root / 'coverage/integration/coverage-summary.json'), root) is None: raise ValueError('invalid integration evidence: adapter coverage')
         lines = load(root / 'coverage/coverage-summary.json')['total']['lines']
         if not coverage_ok(lines['covered'], lines['total']): raise ValueError('coverage threshold or invalid coverage')
     else: raise ValueError('unknown policy mode')

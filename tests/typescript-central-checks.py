@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+import importlib.machinery
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -11,6 +13,10 @@ import unittest
 central = Path(__file__).resolve().parent.parent
 service = Path(os.environ['TYPESCRIPT_CHECKS_TEST_SERVICE']).resolve(strict=True)
 checker = central / 'scripts/typescript-checks'
+loader = importlib.machinery.SourceFileLoader('policy', str(central / 'scripts/typescript-policy'))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+policy = importlib.util.module_from_spec(spec)
+loader.exec_module(policy)
 
 
 class CentralChecks(unittest.TestCase):
@@ -196,6 +202,61 @@ class CentralChecks(unittest.TestCase):
         self.assertNotEqual(self.run_check('integration').returncode, 0)
         (self.root / 'target/quality/vitest-results.json').write_text(json.dumps({'success': True, 'numTotalTests': 1, 'numPassedTests': 1, 'testResults': []}))
         self.assertNotEqual(self.run_check('integration').returncode, 0)
+
+    def test_integration_pass_runs_only_container_tests_outside_unit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'node_modules').symlink_to(service / 'node_modules', target_is_directory=True)
+            shutil.copyfile(service / 'package.json', root / 'package.json')
+            (root / 'test/unit').mkdir(parents=True)
+            fast = root / 'test/unit/fast.test.mjs'
+            fast.write_text('import { test } from "vitest";\n')
+            container = root / 'test/postgres.test.mjs'
+            container.write_text('import { test } from "vitest";\nimport { PostgreSqlContainer } from "@testcontainers/postgresql";\n')
+            def report(*paths, status='passed'):
+                return {'testResults': [{'name': str(p), 'assertionResults': [{'status': status}]} for p in paths]}
+            self.assertIsNone(policy.test_partition(root, report(fast), report(container)))
+            # The unit tests ran in the integration pass too (a test.dir the gate did not override).
+            self.assertIn('test/unit/', policy.test_partition(root, report(fast), report(container, fast)))
+            # The unit pass missed a test in test/unit/, or never ran.
+            self.assertIn('unit pass', policy.test_partition(root, None, report(container)))
+            self.assertIn('unit pass', policy.test_partition(root, report(fast, container), report(container)))
+            # Fast tests moved outside test/unit/ are not integration evidence.
+            moved = root / 'test/fast/fake.test.mjs'
+            moved.parent.mkdir()
+            moved.write_text('import { test } from "vitest";\n// import { GenericContainer } from "testcontainers";\n/* import "testcontainers"; */\n')
+            self.assertIn('Testcontainers', policy.test_partition(root, report(fast), report(container, moved)))
+            for text in ('const fake = true; // import("testcontainers")\n',
+                         'const s = \'import("testcontainers")\';\n',
+                         'const src = `\nimport { GenericContainer } from "testcontainers";\n`;\n',
+                         'loader.import("testcontainers"); $import("testcontainers");\n',
+                         'const pattern = /import("testcontainers")/;\n'):
+                moved.write_text(text)
+                self.assertIn('Testcontainers', policy.test_partition(root, report(fast), report(container, moved)), text)
+            moved = moved.rename(moved.with_suffix('.ts'))
+            for text in ('import type { StartedTestContainer } from "testcontainers";\n',
+                         'import { type StartedTestContainer } from "testcontainers";\n',
+                         'type C = import("testcontainers").GenericContainer;\n'):
+                moved.write_text(text)
+                self.assertIn('Testcontainers', policy.test_partition(root, report(fast), report(container, moved)), text)
+            moved.write_text('import{GenericContainer}from"testcontainers";\n')
+            self.assertIsNone(policy.test_partition(root, report(fast), report(container, moved)))
+            moved.write_text('const { GenericContainer } = await import("testcontainers");\n')
+            self.assertIsNone(policy.test_partition(root, report(fast), report(container, moved)))
+            # A unit test with a name the gate's pattern does not know still has to run in the unit pass.
+            odd = root / 'test/unit/odd.check.ts'
+            odd.write_text('')
+            self.assertIn('did not run', policy.test_partition(root, None, report(container)))
+            self.assertIsNone(policy.test_partition(root, report(fast, odd), report(container, moved)))
+            odd.unlink()
+            self.assertIn('no passing', policy.test_partition(root, report(fast), report(container, status='failed')))
+            self.assertIn('invalid', policy.test_partition(root, report(fast), {}))
+            fast.unlink()
+            self.assertIsNone(policy.test_partition(root, None, report(container)))
+            (root / 'test/unit/.gitkeep').write_text('')
+            self.assertIn('did not run', policy.test_partition(root, None, report(container)))
+            self.assertIsNone(policy.test_partition(root, report(), report(container)))
+            self.assertIn('unit pass', policy.test_partition(root, report(container), report(container)))
 
     def test_missing_contract_tool_is_failure(self):
         env = dict(self.env, PATH='/nonexistent')
