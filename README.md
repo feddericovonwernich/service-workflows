@@ -17,7 +17,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: feddericovonwernich/service-workflows/.github/workflows/quality.yml@main
+    uses: fvw-development-center/service-workflows/.github/workflows/quality.yml@main
 ```
 
 Call the publisher only from `push` on `main` or `workflow_dispatch`. It derives the caller event, ref, and SHA from GitHub context; the final publisher job needs package write access:
@@ -28,5 +28,5 @@ jobs:
     permissions:
       contents: read
       packages: write
-    uses: feddericovonwernich/service-workflows/.github/workflows/publish-image.yml@main
+    uses: fvw-development-center/service-workflows/.github/workflows/publish-image.yml@main
 ```

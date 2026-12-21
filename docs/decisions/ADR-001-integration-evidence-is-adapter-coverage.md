@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-19
-- **Issue:** [#31](https://github.com/feddericovonwernich/service-workflows/issues/31)
+- **Issue:** [#31](https://github.com/fvw-development-center/service-workflows/issues/31)
 
 ## Context
 
